@@ -59,6 +59,9 @@ export interface RunWatcherStartInput {
 	start(opts: {
 		signal: AbortSignal;
 		registerKill(kill: () => void): void;
+		/** Delivers a steering message to the live child. Returns false when the
+		 *  child is no longer accepting input (settling, killed). */
+		registerSteer?(steer: (message: string) => boolean): void;
 		onProgress(progress: RunProgress): void;
 	}): Promise<SingleResult>;
 }
@@ -79,6 +82,10 @@ export interface RunWatcher {
 	entries(): Array<AcceptedRun & { elapsedMs: number; deliveryError?: string }>;
 	snapshot(): RunningTask[];
 	cancel(runId: number): { ok: true } | { ok: false; error: string };
+	/** Deliver a steering message to a running child (ADR-0022). */
+	steer(runId: number, message: string): { ok: true; agent: string } | { ok: false; error: string };
+	/** Agent and persistent session of a run, live or retained (ADR-0011/0022). */
+	sessionInfo(runId: number): { agent: string; state: RunState; settled: boolean; sessionId?: string; sessionFile?: string } | undefined;
 	abortAll(): void;
 	confirmDeliveries(deliveryIds: ReadonlySet<string>): void;
 	retryDelivery(runId: number): { ok: true } | { ok: false; error: string };
@@ -103,6 +110,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		acceptedAt: number;
 		controller: AbortController;
 		kill?: () => void;
+		steer?: (message: string) => boolean;
 		killIssued: boolean;
 		cancelled: boolean;
 		aborted: boolean;
@@ -120,6 +128,11 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		result: Promise<SingleResult>;
 	}
 	const records = new Map<number, Record>();
+	/** Sessions of settled runs, retained after delivery confirmation deletes
+	 *  the record, so a follow-up can still resume them (ADR-0022). Bounded. */
+	const settledSessions = new Map<number, { agent: string; sessionId?: string; sessionFile?: string }>();
+	const settledRuns = new Set<number>();
+	const SETTLED_SESSION_LIMIT = 32;
 	const queue: number[] = [];
 	let active = 0;
 	let draining = false;
@@ -190,6 +203,24 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			errorMessage: record.cancelled ? "Cancelled by orchestrator." : "Parent session aborted.",
 		};
 		record.outcome = result;
+		settledRuns.add(record.input.runId);
+		while (settledRuns.size > 256) {
+			const oldest = settledRuns.values().next().value;
+			if (oldest === undefined) break;
+			settledRuns.delete(oldest);
+		}
+		if (result.sessionId || result.sessionFile) {
+			settledSessions.set(record.input.runId, {
+				agent: record.input.agent,
+				sessionId: result.sessionId,
+				sessionFile: result.sessionFile,
+			});
+			while (settledSessions.size > SETTLED_SESSION_LIMIT) {
+				const oldest = settledSessions.keys().next().value;
+				if (oldest === undefined) break;
+				settledSessions.delete(oldest);
+			}
+		}
 		if (record.aborted || record.input.pushResult === false) records.delete(record.input.runId);
 		else {
 			record.state = "delivery-pending";
@@ -217,6 +248,10 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 							if (record.kill) return;
 							record.kill = handle;
 							if (record.cancelled || record.aborted) kill(record);
+						},
+						registerSteer: (handle) => {
+							if (record.settled) return;
+							record.steer = handle;
 						},
 						onProgress: (progress) => {
 							if (record.settled) return;
@@ -325,6 +360,34 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			id: r.input.widgetKey, agent: r.input.agent, task: r.input.task, mode: r.input.mode,
 			state: r.state, ...r.progress,
 		})),
+		steer(runId, message) {
+			const record = records.get(runId);
+			if (!record || record.aborted) {
+				if (settledRuns.has(runId)) return { ok: false, error: `Run ${runId} has settled; use {action: "follow-up", runId} to continue its session.` };
+				return { ok: false, error: `No live run with id ${runId}.` };
+			}
+			if (record.settled) return { ok: false, error: `Run ${runId} has settled; use {action: "follow-up", runId} to continue its session.` };
+			if (!record.started) return { ok: false, error: `Run ${runId} is queued and has no child yet; steering is delivered only after it starts.` };
+			if (!record.steer) return { ok: false, error: `Run ${runId} is not accepting steering yet.` };
+			if (!record.steer(message)) return { ok: false, error: `Run ${runId} stopped accepting steering (settling or killed).` };
+			return { ok: true, agent: record.input.agent };
+		},
+		sessionInfo(runId) {
+			const record = records.get(runId);
+			if (record) {
+				const outcome = record.outcome;
+				return {
+					agent: record.input.agent,
+					state: record.state,
+					settled: record.settled,
+					sessionId: outcome?.sessionId,
+					sessionFile: outcome?.sessionFile,
+				};
+			}
+			const kept = settledSessions.get(runId);
+			if (!kept) return undefined;
+			return { agent: kept.agent, state: "delivery-pending", settled: true, sessionId: kept.sessionId, sessionFile: kept.sessionFile };
+		},
 		cancel(runId) {
 			const record = records.get(runId);
 			if (!record || record.settled) return { ok: false, error: `No live run with id ${runId}. Finished runs cannot be cancelled; use {action: "status"} to list runs.` };

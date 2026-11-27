@@ -215,3 +215,49 @@ test("real child: idempotent cancellation escalates ignored SIGTERM after 3 seco
 	assert.equal(h.audit().termCount, 1);
 	h.assertClean();
 });
+
+test("real child: steering sends an RPC steer while it runs and refuses after abort", { timeout: 8000 }, async (t) => {
+	const controller = new AbortController();
+	let steer: ((message: string) => boolean) | undefined;
+	const h = harness(t, "cancel", {
+		signal: controller.signal,
+		registerSteer: (handle) => { steer = handle; },
+	});
+	const run = runSingleAgent(h.options);
+	const deadline = Date.now() + 4000;
+	for (;;) {
+		let started = false;
+		try {
+			started = !!steer && !!h.audit().commands?.some((command: { type: string }) => command.type === "prompt");
+		} catch {
+			// The fixture writes audit.json after it starts; ENOENT means "not yet".
+		}
+		if (started) break;
+		if (Date.now() > deadline) throw new Error("child did not start");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal(steer!("focus on auth"), true);
+	await new Promise((resolve) => setTimeout(resolve, 60));
+	assert.deepEqual(
+		h.audit().commands.filter((command: { type: string }) => command.type === "steer").map((command: { message: string }) => command.message),
+		["focus on auth"],
+	);
+	controller.abort();
+	const result = await run;
+	assert.equal(result.stopReason, "aborted");
+	assert.equal(steer!("too late"), false, "a killed child refuses steering");
+});
+
+test("real child: a follow-up resumes the session and never issues new_session", { timeout: 8000 }, async (t) => {
+	const h = harness(t, "success", { resumeSession: "sess-1" });
+	const result = await runSingleAgent(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	const audit = h.audit();
+	assert.equal(audit.args[audit.args.indexOf("--session") + 1], "sess-1");
+	assert.equal(audit.args.includes("--no-session"), false);
+	assert.deepEqual(
+		audit.commands.map((command: { type: string }) => command.type),
+		["get_state", "set_session_name", "prompt"],
+		"resume must not switch away with new_session",
+	);
+});

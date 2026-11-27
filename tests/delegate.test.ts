@@ -625,9 +625,9 @@ test("buildDelegateParams: empty fleet omits the enum (free-form, no empty-enum 
 	}
 });
 
-test("buildDelegateParams: discovery/control actions include explicit Result retry", () => {
+test("buildDelegateParams: discovery/control actions include steering, follow-up and explicit Result retry", () => {
 	const params = buildDelegateParams(FLEET);
-	assert.deepEqual((params.properties.action as any).enum, ["list", "sessions", "status", "cancel", "retry-delivery"]);
+	assert.deepEqual((params.properties.action as any).enum, ["list", "sessions", "status", "cancel", "steer", "follow-up", "retry-delivery"]);
 });
 
 test("agentNameParam: description carries the valid names so models without enum support still see them", () => {
@@ -1032,6 +1032,10 @@ type RecordedCall = {
 	maxTurns: number;
 	blockedTools: string[];
 	killCount: number;
+	steers: string[];
+	agentConfig?: any;
+	resumeSession?: string;
+	p2p?: any;
 };
 
 type DispatchHarness = {
@@ -1082,8 +1086,9 @@ function dispatchHarness(agents: any[] | null = null, depsOverride: Record<strin
 	const pending = new Map<number, (result: SingleResult) => void>();
 	let nextRunKey = 1;
 	const runAgent = (call: any) => {
-		const record: RecordedCall = { agent: call.agentName, task: call.task, maxTurns: call.maxTurns, blockedTools: call.blockedTools, killCount: 0 };
+		const record: RecordedCall = { agent: call.agentName, task: call.task, maxTurns: call.maxTurns, blockedTools: call.blockedTools, killCount: 0, steers: [], agentConfig: call.agentConfig, resumeSession: call.resumeSession, p2p: call.p2p };
 		call.registerKill?.(() => record.killCount++);
+		call.registerSteer?.((message: string) => { record.steers.push(message); return true; });
 		calls.push(record);
 		const key = nextRunKey++;
 		return new Promise<SingleResult>((resolve) => {
@@ -1796,3 +1801,117 @@ for (const event of ["session_start", "session_shutdown"]) {
 		assert.equal(h.sendCalls.length, 0);
 	});
 }
+
+// ── Steering, follow-up and per-dispatch overlays (ADR-0022) ────────────────
+
+test("steer delivers to a live run, then refuses it after settlement with a follow-up hint", async () => {
+	const h = dispatchHarness();
+	const accepted = await h.execute({ agent: "scout", task: "long recon" });
+	const runId = accepted.details.accepted[0].runId;
+	const delivered = await h.execute({ action: "steer", runId, message: "focus on auth only" });
+	assert.equal(delivered.isError, undefined);
+	assert.deepEqual(h.calls[0].steers, ["focus on auth only"]);
+	h.resolveRun(); await h.drain();
+	const late = await h.execute({ action: "steer", runId, message: "too late" });
+	assert.equal(late.isError, true);
+	assert.match(late.content[0].text, /settled.*follow-up/i);
+});
+
+test("steer validates runId and message before touching the run", async () => {
+	const h = dispatchHarness();
+	assert.equal((await h.execute({ action: "steer", runId: 1, message: "" })).isError, true);
+	assert.equal((await h.execute({ action: "steer", runId: 0, message: "x" })).isError, true);
+	assert.equal(h.calls.length, 0);
+});
+
+test("follow-up on a finished run resumes its session as a new run", async () => {
+	const h = dispatchHarness();
+	const accepted = await h.execute({ agent: "scout", task: "first pass" });
+	const runId = accepted.details.accepted[0].runId;
+	h.resolveRun({ sessionId: "sess-1", sessionFile: "/tmp/sess-1.jsonl" });
+	await h.drain();
+	const follow = await h.execute({ action: "follow-up", runId, task: "now check the tests" });
+	assert.equal(follow.details.mode, "accepted");
+	assert.equal(h.calls.length, 2);
+	assert.equal(h.calls[1].resumeSession, "sess-1");
+	assert.equal(h.calls[1].agent, "scout");
+});
+
+test("follow-up on a live run steers instead of spawning a second run", async () => {
+	const h = dispatchHarness();
+	const accepted = await h.execute({ agent: "scout", task: "still working" });
+	const runId = accepted.details.accepted[0].runId;
+	const follow = await h.execute({ action: "follow-up", runId, task: "also read the tests" });
+	assert.match(follow.content[0].text, /still live|steering/i);
+	assert.equal(h.calls.length, 1);
+	assert.deepEqual(h.calls[0].steers, ["also read the tests"]);
+});
+
+test("follow-up by sessionId requires the agent name", async () => {
+	const h = dispatchHarness();
+	const out = await h.execute({ action: "follow-up", sessionId: "sess-1", task: "continue" });
+	assert.equal(out.isError, true);
+	assert.match(out.content[0].text, /agent name/);
+	assert.equal(h.calls.length, 0);
+});
+
+test("inline overlays change model, thinking, tools, maxTurns and systemPrompt for one dispatch", async () => {
+	const h = dispatchHarness();
+	await h.execute({
+		agent: "scout",
+		task: "specialist pass",
+		model: "test/specialist",
+		thinking: "high",
+		tools: ["read"],
+		blockTools: ["bash"],
+		maxTurns: 3,
+		systemPrompt: "You are a specialist reviewer.",
+	});
+	const call = h.calls[0];
+	assert.equal(call.agentConfig.model, "test/specialist");
+	assert.equal(call.agentConfig.thinking, "high");
+	assert.deepEqual(call.agentConfig.tools, ["read"]);
+	assert.deepEqual(call.agentConfig.blockTools, ["bash"]);
+	assert.equal(call.maxTurns, 3);
+	assert.equal(call.agentConfig.systemPrompt, "You are a specialist reviewer.");
+});
+
+test("inline overlays apply per parallel task, not to the whole batch", async () => {
+	const h = dispatchHarness();
+	await h.execute({
+		tasks: [
+			{ agent: "scout", task: "plain" },
+			{ agent: "scout", task: "specialist", model: "test/specialist", systemPrompt: "Specialist." },
+		],
+	});
+	assert.equal(h.calls[0].agentConfig.model, undefined);
+	assert.equal(h.calls[1].agentConfig.model, "test/specialist");
+	assert.equal(h.calls[1].agentConfig.systemPrompt, "Specialist.");
+});
+
+test("invalid inline overrides are rejected before admission", async () => {
+	const h = dispatchHarness();
+	for (const bad of [
+		{ thinking: "nope" },
+		{ model: "" },
+		{ tools: [] },
+		{ maxTurns: 0 },
+		{ systemPrompt: "   " },
+	]) {
+		const out = await h.execute({ agent: "scout", task: "x", ...bad });
+		assert.equal(out.isError, true, JSON.stringify(bad));
+	}
+	assert.equal(h.calls.length, 0);
+});
+
+test("p2p passes the router endpoint to the child only when the config enables it", async () => {
+	const off = dispatchHarness();
+	await off.execute({ agent: "scout", task: "no p2p" });
+	assert.equal(off.calls[0].p2p, undefined);
+	const on = dispatchHarness(null, { getP2p: () => true, getP2pMaxMessages: () => 5 });
+	await on.execute({ agent: "scout", task: "with p2p" });
+	assert.equal(typeof on.calls[0].p2p?.socketPath, "string");
+	assert.equal(typeof on.calls[0].p2p?.token, "string");
+	assert.equal(on.calls[0].p2p?.runId >= 1, true);
+	await on.emit("session_shutdown");
+});

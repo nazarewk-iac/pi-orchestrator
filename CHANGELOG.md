@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `delegate({action:"steer", runId, message})` delivers new instructions to a running child through RPC `steer`.
+- `delegate({action:"follow-up", runId|sessionId, task})` continues a live child as steering, or resumes a finished child in its own pi session. Session identity survives delivery confirmation.
+- Per-dispatch agent overlays: `model`, `thinking`, `tools`, `blockTools`, `maxTurns`, `systemPrompt` on a single dispatch and on each `tasks[]`/`chain[]` entry. `systemPrompt` replaces the agent body.
+- Opt-in peer messaging (`p2p`, default `false`): a parent-hosted Unix-socket router and a child-side `talk` tool let subagents message each other. Delivery is asynchronous steering, bounded by `p2pMaxMessages` (default 20) per sender.
+
 ## [0.11.0] - 2026-10-26
 
 ### Added

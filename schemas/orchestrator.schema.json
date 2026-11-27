@@ -157,6 +157,65 @@
         }
       ]
     },
+    "childContext": {
+      "type": "object",
+      "required": [
+        "default",
+        "providers",
+        "models",
+        "fullAgents"
+      ],
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "string",
+              "const": "minimal"
+            },
+            {
+              "type": "string",
+              "const": "full"
+            }
+          ],
+          "description": "How much context a child loads. auto (default) is minimal for the providers/models listed below, otherwise full. minimal is always minimal; full is never. A child that gets minimal context spawns with --no-context-files --no-skills --no-prompt-templates, does not receive the forwarded parent prompt, and gets a compact rules block.",
+          "default": "auto"
+        },
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "description": "Provider name prefixes that default to minimal context in auto mode.",
+          "default": [
+            "brys"
+          ]
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "description": "Model id substrings that default to minimal context in auto mode.",
+          "default": []
+        },
+        "fullAgents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "description": "Agent names that always get full context (case-sensitive opt-out), even in auto or minimal mode.",
+          "default": []
+        }
+      },
+      "additionalProperties": false
+    },
     "maxTurns": {
       "type": "integer",
       "description": "Default subagent turn budget; per-agent frontmatter maxTurns overrides it. Soft grace asks the child to wrap up at the budget; hard kill at budget + 5 reports turn-budget-exhausted and preserves partial output. Must be a positive integer; invalid runtime values fall back to the default without coercion.",
@@ -198,6 +257,18 @@
       "type": "boolean",
       "description": "Default delegate dispatch mode. true returns an acceptance immediately and delivers the settled result later; false blocks for the final result. An explicit per-call async overrides this; chains always block regardless.",
       "default": true
+    },
+    "p2p": {
+      "type": "boolean",
+      "description": "Peer messaging between subagents (ADR-0022). true gives every child a `talk` tool and lets it message another RUNNING child in the same session; the parent hosts a session-scoped Unix-socket router and loads this extension in the child for the tool. Delivery is asynchronous: the call returns accepted and the reply arrives as a steering message. false (default) removes the tool and the socket.",
+      "default": false
+    },
+    "p2pMaxMessages": {
+      "type": "integer",
+      "description": "Maximum peer messages one run may SEND per session when p2p is on. The router rejects the next send with a budget error; turn budgets still bound the run. Must be a positive safe integer; invalid runtime values fall back to 20.",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "default": 20
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

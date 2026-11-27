@@ -230,6 +230,22 @@ An invalid value warns once and falls back to inheritance. The shipped fleet com
 
 `modelOverrides` pins a model per agent name, e.g. `{ "scout": "openrouter/some-cheap-model" }`. Precedence: a `modelOverrides` entry beats the agent's frontmatter `model`, which beats the dispatching session's model. When the agent defines neither a model nor an explicit thinking level (see [Thinking levels](#thinking-levels)), the child also inherits the session's thinking level.
 
+## Peer messaging (p2p)
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `p2p` | boolean | `false` | Give every child a `talk` tool and host the session-scoped peer router. Adds one extension load per child. |
+| `p2pMaxMessages` | positive integer | `20` | Maximum peer messages one run may send per session. |
+
+With `p2p: true` the parent starts a Unix-socket router in a 0700 temporary directory and passes
+`PI_ORCHESTRATOR_P2P_SOCKET`, `PI_ORCHESTRATOR_P2P_TOKEN` and `PI_ORCHESTRATOR_RUN_ID` to each
+child. The extension is added to the child through `-e` **without** `--no-extensions`, so normal
+discovery for a child with an empty `childExtensions` list is preserved. A child with an explicit
+`tools` allowlist gets `talk` appended automatically.
+
+Peer delivery is steering, not a nested delegation: the router can only message a run that already
+exists. Off by default because it widens what a child can do.
+
 ## Turn budgets and stall recovery
 
 `maxTurns` sets the turn budget for subagents, enforced in two stages:

@@ -64,6 +64,20 @@ Discovery/control actions include `list`, `sessions`, `status`, `cancel`, and `r
 
 **Extension integration (Pi 1.3.0):** other extensions in the same parent session can tap into our agent-result mechanism through the `async-work:providers:v1` event-bus protocol. Emit a discovery request to obtain the agent provider, then claim and collect results through its lease API. No specific consumer extension is required or added as a dependency. See [Event-bus integration](docs/usage.md#event-bus-integration-pi-130) for the protocol and an example.
 
+## Steering, follow-up and peer messages
+
+A dispatch is not a fire-and-forget queue with one answer:
+
+- `{action:"steer", runId, message}` sends new instructions to a **running** child. It lands as a user message in its next turn.
+- `{action:"follow-up", runId, task}` continues a **finished** child in its own pi session (`--session`, no `new_session`), or steers a live one. The follow-up is a new run with the normal delivery.
+- With `p2p: true`, every child gets a `talk` tool: `{action:"list"}` shows live peers, `{action:"send", to, message}` messages one. The parent routes it as steering; the reply arrives later in the sender's context. No blocking, no deadlock, `p2pMaxMessages` bounds the loop.
+
+Per-dispatch overlays change capability without a new agent file: `model`, `thinking`, `tools`,
+`blockTools`, `maxTurns` and `systemPrompt` on a single dispatch or on each `tasks[]`/`chain[]`
+entry. A prompt changes behaviour; these fields change the model, window, toolset and budget.
+
+See [ADR-0022](docs/adr/0022-steering-peer-messaging-overlays.md).
+
 ## Optional pi-atelier fleet panel
 
 With [pi-atelier](https://github.com/michaelmjhhhh/pi-atelier) supporting sidebar contributions installed, **Orchestrator Fleet** (`orchestrator:fleet`) is available through its public `pi-atelier:sidebar-panels` protocol v1. The integration adds no dependency: pi-atelier is not required. The sidebar has its own compact layout, separate from the live transcript-area fleet widget.

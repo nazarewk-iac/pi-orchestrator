@@ -33,7 +33,45 @@ The tool accepts exactly one dispatch shape:
   { agent: "scout", task: "Find the configuration loader and cite relevant files." },
   { agent: "planner", task: "Using these findings, propose a test plan: {previous}" }
 ] }
+
+// Per-dispatch overlay: no agent file needed for a one-off specialist.
+{ agent: "worker", task: "Review the diff for race conditions.",
+  model: "brys/qfn", thinking: "high", tools: ["read", "grep"],
+  systemPrompt: "You are a concurrency reviewer. Report defects only." }
 ```
+
+Overlay fields are `model`, `thinking`, `tools`, `blockTools`, `maxTurns` and `systemPrompt`.
+They apply to that dispatch only; `systemPrompt` replaces the agent body. They are also accepted on
+each `tasks[]` and `chain[]` entry. Invalid values are rejected before any run is admitted.
+
+## Steering and follow-up
+
+```js
+// While a worker runs:
+{ action: "steer", runId: 7, message: "Stop after the parser; do not touch the CLI." }
+
+// After it settles, continue the same session:
+{ action: "follow-up", runId: 7, task: "Now add the test you skipped." }
+```
+
+A live follow-up is steering, not a second run. A finished follow-up is a new run that resumes the
+child's persistent session. `childSessions: false` leaves no session to resume; pass an explicit
+`sessionId` or keep sessions on.
+
+## Peer messages (p2p)
+
+With `"p2p": true` in the config, every child gets a `talk` tool:
+
+```js
+{ action: "list" }                              // live peers and their run ids
+{ action: "send", to: 12, message: "Check the schema I just changed." }
+```
+
+The parent forwards the message to run 12 as steering, prefixed with the sender's run id. The reply
+arrives later as a steering message in the sender's context. Delivery is asynchronous on purpose:
+no request/response correlation, no A-waits-B deadlock. `p2pMaxMessages` (default 20) bounds what one
+run may send; turn budgets still bound the run. The router is a session-scoped Unix socket in a 0700
+directory, and every request carries the session token.
 
 Single and parallel dispatches return run ids after admission by default; outcomes arrive in the parent conversation automatically. **Accepted means owned, not necessarily started:** the run may be queued. Keep working or end the turn; do not poll for completion.
 
@@ -51,6 +89,8 @@ These actions never launch Workers:
 | `{action: "sessions"}` | List the current parent's persistent subagent transcripts, newest first. |
 | `{action: "status"}` | Show queued and active runs, plus pending or failed outcome delivery. |
 | `{action: "cancel", runId}` | Cancel one run, including queued work; its cancelled outcome is still returned or delivered. |
+| `{action: "steer", runId, message}` | Deliver new instructions to a **running** child. The message lands as a user message in its next turn; the run's own result still arrives normally. Queued and settled runs refuse with a hint. |
+| `{action: "follow-up", runId, task}` | Continue a child. Live: the task is delivered as steering (no second run). Finished: a new run resumes the child's pi session with `--session`, so the prompt lands in the same transcript. `{sessionId, agent, task}` works without a run id. |
 | `{action: "retry-delivery", runId}` | Explicitly resubmit a retained async outcome, never rerun the Worker. An earlier ambiguous submission may cause duplicates; confirmed insertion is never resent. |
 
 Every `agent` field in the tool schema carries an enum of the fleet discovered at extension load (free-form input when the fleet is empty). The `list` action and `Unknown agent` error reflect the current fleet, including agents added mid-session. See [agent discovery](custom-agents.md#agent-discovery) for directories and precedence.

@@ -115,6 +115,16 @@ const configDefinition = Type.Object({
 		description: "Default delegate dispatch mode. true returns an acceptance immediately and delivers the settled result later; false blocks for the final result. An explicit per-call async overrides this; chains always block regardless.",
 		default: true,
 	}),
+	p2p: Type.Boolean({
+		description: "Peer messaging between subagents (ADR-0022). true gives every child a `talk` tool and lets it message another RUNNING child in the same session; the parent hosts a session-scoped Unix-socket router and loads this extension in the child for the tool. Delivery is asynchronous: the call returns accepted and the reply arrives as a steering message. false (default) removes the tool and the socket.",
+		default: false,
+	}),
+	p2pMaxMessages: Type.Integer({
+		description: "Maximum peer messages one run may SEND per session when p2p is on. The router rejects the next send with a budget error; turn budgets still bound the run. Must be a positive safe integer; invalid runtime values fall back to 20.",
+		minimum: 1,
+		maximum: Number.MAX_SAFE_INTEGER,
+		default: 20,
+	}),
 });
 
 export type OrchestratorConfig = Static<typeof configDefinition>;

@@ -74,6 +74,7 @@ import { StringDecoder } from "node:string_decoder";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -82,8 +83,10 @@ import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth }
 import { Type } from "typebox";
 import type { AgentConfig } from "./agents.ts";
 import { loadConfig, toolMatchesAnyMatcher } from "./config.ts";
+import { THINKING_LEVELS } from "./config-schema.ts";
 import { createRunWatcher, type RunDelivery, type RunHandle, type RunWatcher, type RunWatcherStartInput, type RunningTask } from "./run-lifecycle.ts";
 import { createSessionStats, type SessionStats } from "./session-stats.ts";
+import { createPeerRouter } from "./p2p.ts";
 import type { PeekEntry } from "./runs-peek.ts";
 export { createRunWatcher, type RunDelivery, type RunWatcher } from "./run-lifecycle.ts";
 
@@ -140,7 +143,7 @@ let sessionStats: SessionStats = createSessionStats();
  * `/orchestrator-runs` needs it to open that run in a pane (ADR-0011 keeps the
  * child a real pi session, so the id is enough to fork or resume it).
  */
-const peekByRun = new Map<number, { sessionId?: string; sessionFile?: string }>();
+const peekByRun = new Map<number, { agent: string; sessionId?: string; sessionFile?: string }>();
 
 /** Finished runs, newest first, for the picker. Bounded: the list is a UI aid. */
 const RECENT_PEEK_LIMIT = 10;
@@ -907,6 +910,11 @@ export function buildChildSpawnArgs(opts: {
 	 *  sub-sessions of a session live in one place). Omitted → pi's default
 	 *  per-cwd sessions dir. */
 	sessionDir?: string;
+	/** Resume this session (path or id) instead of starting a new one (ADR-0022). */
+	resumeSession?: string;
+	/** Extra -e sources added WITHOUT --no-extensions, so a child keeps its
+	 *  normal extension discovery (the p2p tool needs one). */
+	extraExtensions?: string[];
 }): string[] {
 	const args: string[] = ["--mode", "rpc"];
 	if (opts.minimal) args.push("--no-context-files", "--no-skills", "--no-prompt-templates");
@@ -917,8 +925,14 @@ export function buildChildSpawnArgs(opts: {
 		args.push("--no-extensions");
 		for (const ext of opts.extensions) args.push("-e", ext);
 	}
+	for (const ext of opts.extraExtensions ?? []) args.push("-e", ext);
 	if (opts.excludeTools.length > 0) args.push("--exclude-tools", opts.excludeTools.join(","));
-	if (opts.persistSessions) {
+	if (opts.resumeSession) {
+		// Continue an existing session: pi loads its history and the prompt
+		// lands in the same transcript. --no-session would discard the resume.
+		if (opts.sessionDir) args.push("--session-dir", opts.sessionDir);
+		args.push("--session", opts.resumeSession);
+	} else if (opts.persistSessions) {
 		if (opts.sessionDir) args.push("--session-dir", opts.sessionDir);
 	} else {
 		args.push("--no-session");
@@ -935,6 +949,12 @@ export function buildChildSpawnArgs(opts: {
  * and unaffected. Format conforms to pi's assertValidSessionId
  * (/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/ — hex slug satisfies it).
  */
+/** The extension entry next to this module: a child loads it via -e for p2p. */
+export function orchestratorEntryPath(): string {
+	// @ts-expect-error TS1470: import.meta not allowed in CJS output (nodenext module)
+	return path.join(path.dirname(fileURLToPath(import.meta.url)), "index.ts");
+}
+
 export function stableSessionId(agentName: string, model: string | undefined): string {
 	return createHash("sha1")
 		.update(`orchestrator:${agentName}:${model ?? "default"}`)
@@ -1060,6 +1080,8 @@ export interface RunSingleAgentOptions {
 	dispatchDefaults: DispatchDefaults;
 	agents: AgentConfig[];
 	agentName: string;
+	/** Pre-resolved agent with inline overrides (ADR-0022); wins over agents[]. */
+	agentConfig?: AgentConfig;
 	task: string;
 	maxTurns: number;
 	stallTimeoutMs: number;
@@ -1090,9 +1112,17 @@ export interface RunSingleAgentOptions {
 	/** Sub-session policy (ADR-0011): whether the child keeps a persistent pi
 	 *  session and which parent session file to link it to. */
 	sessionOpts: { persist: boolean; parentSessionFile?: string | undefined };
+	/** Resume this child session (path or id) instead of starting a fresh one
+	 *  (ADR-0022 follow-up). Implies a persistent session. */
+	resumeSession?: string;
+	/** Peer messaging endpoint (ADR-0022): forwarded to the child environment. */
+	p2p?: { socketPath: string; token: string; runId: number };
 	/** Called with the child kill handle (SIGTERM + SIGKILL escalation) the
 	 *  moment the process exists — the run watcher's cancel/abort path. */
 	registerKill?: (kill: () => void) => void;
+	/** Called with the steering handle the moment the process exists. The
+	 *  handle sends an RPC `steer` message to the live child (ADR-0022). */
+	registerSteer?: (steer: (message: string) => boolean) => void;
 	/** Called as soon as the child reports its own pi session, so the caller can
 	 *  map a run id to it (/orchestrator-runs). */
 	onSession?: (info: { sessionId?: string; sessionFile?: string }) => void;
@@ -1120,10 +1150,13 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		makeDetails,
 		onProgress,
 		sessionOpts,
+		resumeSession,
+		p2p,
 		registerKill,
+		registerSteer,
 		onSession,
 	} = opts;
-	const agent = agents.find((a) => a.name === agentName);
+	const agent = opts.agentConfig ?? agents.find((a) => a.name === agentName);
 
 	if (!agent) {
 		const available = agents.map((a) => `"${a.name}"`).join(", ") || "none";
@@ -1144,16 +1177,22 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 	// ADR-0011: persistent sub-sessions are file-per-run — a deterministic id
 	// shared across concurrent same-agent spawns would point two writers at
 	// one JSONL, so the stable cache-shard id is only used for ephemeral runs.
-	const persistSessions = sessionOpts.persist;
+	const persistSessions = sessionOpts.persist || !!resumeSession;
 	const sessionDir = sessionOpts.parentSessionFile ? path.dirname(sessionOpts.parentSessionFile) : undefined;
 	const minimal = useMinimalChildContext(agent.name, model, cwd ?? defaultCwd);
+	// p2p needs this extension inside the child (it registers `talk` there).
+	// extraExtensions is additive: it never forces --no-extensions, so a child
+	// with no childExtensions keeps its normal discovery.
+	const extraExtensions = p2p ? [orchestratorEntryPath()].filter((ext) => !extensions.includes(ext)) : [];
+	const childTools = p2p && agent.tools && !agent.tools.includes("talk") ? [...agent.tools, "talk"] : agent.tools;
 	const args = buildChildSpawnArgs({
 		model,
 		minimal,
 		sessionId: persistSessions ? undefined : stableSessionId(agent.name, model),
 		thinkingLevel: resolveThinkingLevel(agent, dispatchDefaults),
-		tools: agent.tools,
+		tools: childTools,
 		extensions,
+		extraExtensions,
 		// Always-on unregistration (ADR-0008, ADR-0017): pi-accepted matchers
 		// (exact, * glob) pass through to --exclude-tools verbatim so the CHILD's
 		// registry is filtered (covers tools the parent cannot see); ext:<id> and
@@ -1163,6 +1202,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		excludeTools: resolveChildExcludeTools(blockedTools, getAllTools()),
 		persistSessions,
 		sessionDir,
+		resumeSession,
 	});
 
 	let tmpPromptDir: string | null = null;
@@ -1283,6 +1323,13 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					...process.env,
 					PI_ORCHESTRATOR_CHILD: "1",
 					PI_ORCHESTRATOR_BLOCKED_TOOLS: blockedTools.join(","),
+					...(p2p
+						? {
+								PI_ORCHESTRATOR_P2P_SOCKET: p2p.socketPath,
+								PI_ORCHESTRATOR_P2P_TOKEN: p2p.token,
+								PI_ORCHESTRATOR_RUN_ID: String(p2p.runId),
+							}
+						: {}),
 					// Only set when parent-prompt forwarding produced a file
 					// (config forwardParentPrompt; see installChildParentPrompt
 					// in index.ts).
@@ -1494,6 +1541,20 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				// A broken owner hook must not strand an already spawned child.
 				cancelChild();
 			}
+			// Steering (ADR-0022): RPC `steer` delivers a user message to the
+			// live child. Refuse once the child is settling or killed — the run
+			// watcher reports that as "not accepting steering" instead of a
+			// silently dropped message.
+			const steerChild = (message: string): boolean => {
+				if (closed || killing || settled || wasAborted) return false;
+				sendRpc(proc, { type: "steer", message });
+				return true;
+			};
+			try {
+				registerSteer?.(steerChild);
+			} catch {
+				// A broken owner hook must not strand an already spawned child.
+			}
 
 			// Sub-session setup (ADR-0011), best-effort and strictly ordered
 			// before the prompt: pi materializes the session file lazily on the
@@ -1503,6 +1564,9 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			// Failures/timeouts/cancellations skip the link; they never fail the
 			// run. No awaits in the executor itself — the sync executor must not
 			// become an async one.
+			//
+			// A follow-up (resumeSession) must NOT call new_session: that switches
+			// away from the resumed transcript and silently drops its history.
 			const setupSubSession = async (): Promise<void> => {
 				try {
 					if (closed || killing) return;
@@ -1515,8 +1579,16 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 							sessionId: currentResult.sessionId,
 							sessionFile: currentResult.sessionFile,
 						});
+					} else if (resumeSession) {
+						// Best effort: a child that did not answer get_state still
+						// resumes; report what the caller already knew.
+						currentResult.sessionId = path.isAbsolute(resumeSession) ? undefined : resumeSession;
+						currentResult.sessionFile = path.isAbsolute(resumeSession) ? resumeSession : undefined;
+						onSession?.({ sessionId: currentResult.sessionId, sessionFile: currentResult.sessionFile });
 					}
-					if (sessionOpts.parentSessionFile) {
+					// new_session is forbidden on a resume: it would switch away from
+					// the transcript the caller asked us to continue.
+					if (!resumeSession && sessionOpts.parentSessionFile) {
 						const resp = await rpcWaiters.command(
 							{ type: "new_session", parentSession: sessionOpts.parentSessionFile },
 							"sess-link",
@@ -1589,6 +1661,66 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 	}
 }
 
+// ── Per-dispatch agent overlays (ADR-0022) ──────────────────────────────────
+
+/** Inline overrides for one dispatch: the base agent supplies the rest. A
+ *  prompt alone changes behaviour, never capability; these fields are the
+ *  capability axes (model, window, toolset, thinking, turn budget). */
+export interface AgentOverrides {
+	model?: string;
+	thinking?: ThinkingLevel;
+	tools?: string[];
+	blockTools?: string[];
+	maxTurns?: number;
+	systemPrompt?: string;
+}
+
+/** Pure overlay: every field falls back to the base agent. */
+export function applyAgentOverrides(base: AgentConfig, overrides: AgentOverrides | undefined): AgentConfig {
+	if (!overrides) return base;
+	return {
+		...base,
+		model: overrides.model ?? base.model,
+		thinking: overrides.thinking ?? base.thinking,
+		tools: overrides.tools ?? base.tools,
+		blockTools: overrides.blockTools ?? base.blockTools,
+		maxTurns: overrides.maxTurns ?? base.maxTurns,
+		systemPrompt: overrides.systemPrompt ?? base.systemPrompt,
+	};
+}
+
+/** Validate override fields from tool arguments. Returns an error string for
+ *  the first invalid field, or undefined. Strict: no coercion. */
+export function validateAgentOverrides(raw: any): string | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	if (raw.model !== undefined && (typeof raw.model !== "string" || !raw.model.trim())) return "model must be a non-empty string";
+	if (raw.thinking !== undefined && !(typeof raw.thinking === "string" && (THINKING_LEVELS as readonly string[]).includes(raw.thinking))) {
+		return `thinking must be one of: ${THINKING_LEVELS.join(", ")}`;
+	}
+	for (const field of ["tools", "blockTools"] as const) {
+		const value = raw[field];
+		if (value === undefined) continue;
+		if (!Array.isArray(value) || value.length === 0 || value.some((v: unknown) => typeof v !== "string" || !v.trim())) {
+			return `${field} must be a non-empty array of non-empty strings`;
+		}
+	}
+	if (raw.maxTurns !== undefined && !(Number.isSafeInteger(raw.maxTurns) && raw.maxTurns > 0)) return "maxTurns must be a positive integer";
+	if (raw.systemPrompt !== undefined && (typeof raw.systemPrompt !== "string" || !raw.systemPrompt.trim())) return "systemPrompt must be a non-empty string";
+	return undefined;
+}
+
+/** Extract the validated override fields from one task spec. */
+export function agentOverridesFromTask(task: any): AgentOverrides {
+	const out: AgentOverrides = {};
+	if (typeof task?.model === "string") out.model = task.model;
+	if (typeof task?.thinking === "string") out.thinking = task.thinking as ThinkingLevel;
+	if (Array.isArray(task?.tools)) out.tools = task.tools;
+	if (Array.isArray(task?.blockTools)) out.blockTools = task.blockTools;
+	if (Number.isSafeInteger(task?.maxTurns)) out.maxTurns = task.maxTurns;
+	if (typeof task?.systemPrompt === "string") out.systemPrompt = task.systemPrompt;
+	return out;
+}
+
 // ── Tool schema ─────────────────────────────────────────────────────────────
 
 /**
@@ -1612,16 +1744,30 @@ export function agentNameParam(description: string, fleetNames: string[]) {
  * `enum` on every agent-name field lists the agents discovered at extension
  * load (builtin + user + project for the session cwd).
  */
+/** Shared inline-override fields (ADR-0022). A prompt changes behaviour;
+ *  these change capability: model/window, tools, thinking, turn budget, and
+ *  the system prompt itself. */
+const agentOverrideProperties = {
+	model: Type.Optional(Type.String({ minLength: 1, description: "Model for this dispatch (provider/model), overriding the agent's frontmatter for this call only." })),
+	thinking: Type.Optional(Type.Enum(THINKING_LEVELS, { description: "Thinking level for this dispatch, overriding the agent's frontmatter." })),
+	tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool allowlist for this dispatch, replacing the agent's frontmatter tools." })),
+	blockTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool matchers blocked for this dispatch, additive with the global childBlockedTools floor." })),
+	maxTurns: Type.Optional(Type.Integer({ minimum: 1, description: "Turn budget for this dispatch." })),
+	systemPrompt: Type.Optional(Type.String({ minLength: 1, description: "System prompt for this dispatch, REPLACING the agent's body. Keep the role rules you still need; the fleet name and description are unchanged." })),
+};
+
 export function buildDelegateParams(fleetNames: string[], asyncDefault: boolean = true) {
 	return Type.Object({
+		...agentOverrideProperties,
 		action: Type.Optional(
 			Type.String({
-				enum: ["list", "sessions", "status", "cancel", "retry-delivery"],
+				enum: ["list", "sessions", "status", "cancel", "steer", "follow-up", "retry-delivery"],
 				description:
-					"Discovery/control actions: {action: 'list'} returns the current fleet; {action: 'sessions'} lists this session's persistent subagent sub-sessions; {action: 'status'} lists live runs; {action: 'cancel', runId} stops one queued/running run; {action: 'retry-delivery', runId} explicitly resubmits a retained Result (may duplicate a delayed message, never reruns the Worker). Use these instead of polling.",
+					"Discovery/control actions: {action: 'list'} returns the current fleet; {action: 'sessions'} lists this session's persistent subagent sub-sessions; {action: 'status'} lists live runs; {action: 'cancel', runId} stops one queued/running run; {action: 'steer', runId, message} delivers new instructions to a RUNNING child; {action: 'follow-up', runId|sessionId, task} continues a finished child in its own session; {action: 'retry-delivery', runId} explicitly resubmits a retained Result (may duplicate a delayed message, never reruns the Worker). Use these instead of polling.",
 			}),
 		),
-		runId: Type.Optional(Type.Number({ description: "Run id (required for cancel and retry-delivery)" })),
+		runId: Type.Optional(Type.Number({ description: "Run id (required for cancel, steer, follow-up and retry-delivery)" })),
+		message: Type.Optional(Type.String({ description: "Steering message for a RUNNING child (action: 'steer')" })),
 		async: Type.Optional(
 			Type.Boolean({
 				description: asyncDefault
@@ -1637,8 +1783,9 @@ export function buildDelegateParams(fleetNames: string[], asyncDefault: boolean 
 					agent: agentNameParam("Name of the agent to invoke", fleetNames),
 					task: Type.String({ description: "Task to delegate to the agent" }),
 					cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
+					...agentOverrideProperties,
 				}),
-				{ description: "Parallel mode: array of {agent, task}. Max 8." },
+				{ description: "Parallel mode: array of {agent, task}. Max 8. Each entry may carry the inline overrides." },
 			),
 		),
 		chain: Type.Optional(
@@ -1647,8 +1794,9 @@ export function buildDelegateParams(fleetNames: string[], asyncDefault: boolean 
 					agent: agentNameParam("Agent name for this step", fleetNames),
 					task: Type.String({ description: "Task; {previous} inserts the prior step's output" }),
 					cwd: Type.Optional(Type.String({ description: "Working directory" })),
+					...agentOverrideProperties,
 				}),
-				{ description: "Chain mode: sequential steps; {previous} in task inserts prior output" },
+				{ description: "Chain mode: sequential steps; {previous} in task inserts prior output. Each step may carry the inline overrides." },
 			),
 		),
 		cwd: Type.Optional(Type.String({ description: "Working directory (single mode)" })),
@@ -1753,6 +1901,11 @@ export interface DelegateDeps {
 	 *  and used to place child sessions in the parent's session dir.
 	 *  Undefined when the parent runs ephemeral (--no-session). */
 	getParentSessionFile?: (ctx: any) => string | undefined;
+	/** Peer messaging (ADR-0022, orchestrator.jsonc `p2p`). Off by default:
+	 *  a child gets a `talk` tool and the parent hosts the router. */
+	getP2p?: () => boolean;
+	/** Per-sender peer message budget for one session. Falls back to 20. */
+	getP2pMaxMessages?: () => number;
 }
 
 /**
@@ -1859,6 +2012,24 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 	});
 	activeWatcher = watcher;
 
+	// Peer router (ADR-0022): lazy, session-scoped. The watcher is the only
+	// owner of liveness, so `talk` cannot invent a target that does not exist.
+	const peerRouter = createPeerRouter({
+		listRuns: () =>
+			watcher
+				.entries()
+				.filter((entry) => entry.state === "running" || entry.state === "queued")
+				.map((entry) => ({ runId: entry.runId, agent: entry.agent, task: entry.task, state: entry.state ?? "unknown" })),
+		steer: (runId, message) => watcher.steer(runId, message),
+		maxMessages: () => deps.getP2pMaxMessages?.() ?? 20,
+	});
+	let p2pEndpoint: { socketPath: string; token: string } | undefined;
+	const ensureP2p = () => {
+		if (!deps.getP2p?.()) return undefined;
+		p2pEndpoint ??= peerRouter.start();
+		return p2pEndpoint;
+	};
+
 	function confirmReceipts(ctx: any): void {
 		const ids = new Set<string>();
 		try {
@@ -1926,11 +2097,15 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 	pi.on?.("session_start", (_event: any, ctx: any) => {
 		sessionEpoch++;
 		watcher.abortAll();
+		peerRouter.stop();
+		p2pEndpoint = undefined;
 		sessionContext = ctx;
 	});
 	pi.on?.("session_shutdown", () => {
 		sessionEpoch++;
 		watcher.abortAll();
+		peerRouter.stop();
+		p2pEndpoint = undefined;
 		sessionContext = undefined;
 	});
 
@@ -2088,6 +2263,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			sessionContext = ctx;
 			confirmReceipts(ctx);
 			const agents = deps.getAgents();
+			let resumeSession: string | undefined;
 			const details = (mode: "single" | "parallel" | "chain", results: SingleResult[] = []): SubagentDetails => ({ mode, results });
 			const error = (text: string, mode: "single" | "parallel" | "chain" = "single", results: SingleResult[] = []) => ({
 				content: [{ type: "text", text }], details: details(mode, results), isError: true,
@@ -2113,6 +2289,46 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					details: details("single"),
 				};
 			}
+			if (params?.action === "follow-up") {
+				const task = typeof params.task === "string" ? params.task.trim() : "";
+				if (!task) return error('follow-up requires a non-empty task (the message to continue with).');
+				if (params.tasks || params.chain) return error("follow-up continues ONE child session; use a single {runId|sessionId, task}.");
+				let session = typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined;
+				let agentName = typeof params.agent === "string" && params.agent ? params.agent : undefined;
+				if (Number.isSafeInteger(params.runId) && params.runId > 0) {
+					const info = watcher.sessionInfo(params.runId);
+					if (info && !info.settled) {
+						if (info.state === "queued") return error(`Run ${params.runId} is queued and has no session yet; wait for it to start.`);
+						const out = watcher.steer(params.runId, task);
+						if (!out.ok) return error(`follow-up failed: ${out.error}`);
+						return {
+							content: [{ type: "text", text: `Run ${params.runId} (${out.agent}) is still live: the follow-up was delivered as steering, not as a new run. Its final result still arrives normally.` }],
+							details: details("single"),
+						};
+					}
+					const peek = peekByRun.get(params.runId);
+					session = session ?? info?.sessionId ?? info?.sessionFile ?? peek?.sessionId ?? peek?.sessionFile;
+					agentName = agentName ?? info?.agent ?? peek?.agent;
+					if (!session) return error(`Run ${params.runId} has no recorded session; pass sessionId (see {action: "sessions"}).`);
+				}
+				if (!session) return error('follow-up requires {runId} (live or finished) or {sessionId}.');
+				if (!agentName) return error("follow-up by sessionId needs the agent name.");
+				resumeSession = session;
+				// Fall through to single dispatch with the resolved agent and the
+				// original per-call overrides.
+				params = { ...params, action: undefined, agent: agentName, task, runId: undefined, message: undefined };
+			}
+			if (params?.action === "steer") {
+				if (!Number.isSafeInteger(params.runId) || params.runId < 1) return error('steer requires {action: "steer", runId: <number>, message: <string>}. Use {action: "status"} to list live runs.');
+				const message = typeof params.message === "string" ? params.message.trim() : "";
+				if (!message) return error('steer requires a non-empty message.');
+				const out = watcher.steer(params.runId, message);
+				if (!out.ok) return error(`steer failed: ${out.error}`);
+				return {
+					content: [{ type: "text", text: `Steering delivered to run ${params.runId} (${out.agent}). It lands as a user message in the child's next turn; the run's own final result still arrives normally. Do not resend.` }],
+					details: details("single"),
+				};
+			}
 			if (params?.action === "cancel" || params?.action === "retry-delivery") {
 				if (!Number.isSafeInteger(params.runId) || params.runId < 1) return error(`${params.action} requires {action: "${params.action}", runId: <number>}. Use {action: "status"} to list runs.`);
 				const out = params.action === "cancel" ? watcher.cancel(params.runId) : watcher.retryDelivery(params.runId);
@@ -2133,10 +2349,18 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
 			if (hasChain && params.async === true) return error("Chain dispatch is always blocking: {previous} substitution needs each prior result. Drop async or pass async: false.", "chain");
 			if (hasTasks && params.tasks.length > MAX_PARALLEL_TASKS) return error(`Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.`, "parallel");
-			const tasks: Array<{ agent: string; task: string; cwd?: string }> = hasChain ? params.chain : hasTasks ? params.tasks : [{ agent: params.agent, task: params.task, cwd: params.cwd }];
+			const tasks: Array<{ agent: string; task: string; cwd?: string } & AgentOverrides> = hasChain ? params.chain : hasTasks ? params.tasks : [{
+				agent: params.agent, task: params.task, cwd: params.cwd,
+				model: params.model, thinking: params.thinking, tools: params.tools,
+				blockTools: params.blockTools, maxTurns: params.maxTurns, systemPrompt: params.systemPrompt,
+			}];
 			if (tasks.some((t) => !t || typeof t.agent !== "string" || typeof t.task !== "string" || !t.agent || !t.task || (t.cwd !== undefined && typeof t.cwd !== "string"))) return error("Each task requires nonempty agent and task strings, and an optional string cwd.", mode);
 			const unknown = [...new Set(tasks.map((t) => t.agent))].filter((name) => !agents.some((a) => a.name === name));
 			if (unknown.length) return error(`Unknown agent(s): ${unknown.join(", ")}. Available: ${agents.map((a) => a.name).join(", ") || "none"}`, mode);
+			for (const t of tasks) {
+				const invalid = validateAgentOverrides(t);
+				if (invalid) return error(`Invalid inline override for agent ${t.agent}: ${invalid}.`, mode);
+			}
 			const asyncMode = !hasChain && (params.async ?? deps.getAsyncDefault?.() ?? true);
 			const toolSignal = asyncMode ? undefined : signal ?? deps.getSignal();
 			if (toolSignal?.aborted) return error("Delegation aborted before admission.", mode);
@@ -2145,26 +2369,30 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			const dispatchDefaults = deps.getDispatchDefaults(ctx);
 			const extensions = deps.getChildExtensions?.() ?? [];
 			const parentPrompt = deps.getForwardParentPrompt?.() ? deps.getParentPrompt?.() : undefined;
-			const makeInput = (task: typeof tasks[number], index: number, partial: OnUpdateCallback | undefined): RunWatcherStartInput => {
+			const makeInput = (task: typeof tasks[number], index: number, partial: OnUpdateCallback | undefined, resume?: string): RunWatcherStartInput => {
 				const runId = nextFleetRunId();
-				const agent = agents.find((a) => a.name === task.agent)!;
+				const endpoint = ensureP2p();
+				const base = agents.find((a) => a.name === task.agent)!;
+				const agent = applyAgentOverrides(base, agentOverridesFromTask(task));
 				return {
 					runId, agent: task.agent, task: task.task, mode,
 					widgetKey: fleetKey(runId, mode, index), pushResult: !!asyncMode,
-					start: ({ signal: ownedSignal, registerKill, onProgress }) => runAgentCall({
+					start: ({ signal: ownedSignal, registerKill, registerSteer, onProgress }) => runAgentCall({
 						defaultCwd: deps.getCwd(), dispatchDefaults, agents,
-						agentName: task.agent, task: task.task,
+						agentName: task.agent, agentConfig: agent, task: task.task,
 						maxTurns: agent.maxTurns ?? deps.getMaxTurns?.() ?? DEFAULT_MAX_TURNS,
 						stallTimeoutMs: deps.getStallTimeoutMs?.() ?? DEFAULT_STALL_TIMEOUT_MS,
 						blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
 						extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
 						cwd: task.cwd, step: hasChain ? index + 1 : undefined,
-						signal: ownedSignal, registerKill, onProgress, onUpdate: partial,
+						signal: ownedSignal, registerKill, registerSteer, onProgress, onUpdate: partial,
 						makeDetails: (results) => details(mode, results),
 						sessionOpts: { persist: deps.getChildSessions?.() ?? true, parentSessionFile: deps.getParentSessionFile?.(ctx) },
+						resumeSession: resume,
+						p2p: endpoint ? { ...endpoint, runId } : undefined,
 						// Remember the child's own pi session the moment it exists, so the
 						// picker can open that exact run in a pane.
-						onSession: (info) => peekByRun.set(runId, info),
+						onSession: (info) => peekByRun.set(runId, { agent: agent.name, ...info }),
 					}),
 				};
 			};
@@ -2210,7 +2438,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					const summaries = results.map((r) => withTouchedFiles(`### [${r.agent}] ${isFailedResult(r) ? `failed${r.stopReason && r.stopReason !== "end" ? ` (${r.stopReason})` : ""}` : "completed"}\n\n${truncateParallelOutput(getResultOutput(r))}`, r.messages));
 					return { content: [{ type: "text", text: `Parallel: ${results.filter((r) => !isFailedResult(r)).length}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}` }], details: details("parallel", results) };
 				}
-				const handle = watcher.start(makeInput(tasks[0], 0, asyncMode ? undefined : onUpdate));
+				const handle = watcher.start(makeInput(tasks[0], 0, asyncMode ? undefined : onUpdate, resumeSession));
 				if (asyncMode) return acceptedResult([handle]);
 				const result = await handle.result;
 				if (isFailedResult(result)) return error(withTouchedFiles(`Agent ${result.stopReason || "failed"}: ${getResultOutput(result)}`, result.messages), "single", [result]);

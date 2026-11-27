@@ -20,6 +20,7 @@
 import { getSettingsListTheme } from "@earendil-works/pi-coding-agent";
 import { Container, type SettingItem, SettingsList } from "@earendil-works/pi-tui";
 import { discoverAgents } from "./agents.ts";
+import { registerPeerTool } from "./p2p-client.ts";
 import {
 	discoverKeptTools,
 	effectiveKeepTools,
@@ -323,6 +324,11 @@ export function buildDelegateDeps(getConfig: () => OrchestratorConfig, onIdle: (
 		onIdle,
 		onFleetChange,
 		getShowFleetWidget: () => getConfig().showFleetWidget,
+		// Peer messaging (ADR-0022): off unless the config opts in. The router
+		// starts lazily on the first dispatch, so a session that never delegates
+		// never opens a socket.
+		getP2p: () => getConfig().p2p,
+		getP2pMaxMessages: () => getConfig().p2pMaxMessages,
 	};
 }
 
@@ -331,6 +337,9 @@ export default function (pi: any) {
 		installChildWatchdog();
 		installChildToolGate(pi);
 		installChildParentPrompt(pi);
+		// p2p (ADR-0022): the parent passes the socket, token and run id; with
+		// none of them the tool is not registered at all.
+		registerPeerTool(pi);
 		return;
 	}
 

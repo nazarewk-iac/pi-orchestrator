@@ -144,6 +144,8 @@ test("loadConfig: missing file yields full defaults", () => {
 			stallTimeoutMs: 600000,
 			childSessions: true,
 			async: true,
+			p2p: false,
+			p2pMaxMessages: 20,
 		});
 	});
 });

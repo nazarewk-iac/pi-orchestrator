@@ -193,6 +193,8 @@ export function loadConfig(cwd: string = process.cwd()): OrchestratorConfig {
 			childSessions:
 				typeof raw.childSessions === "boolean" ? raw.childSessions : DEFAULT_CONFIG.childSessions,
 			async: typeof raw.async === "boolean" ? raw.async : DEFAULT_CONFIG.async,
+			p2p: typeof raw.p2p === "boolean" ? raw.p2p : DEFAULT_CONFIG.p2p,
+			p2pMaxMessages: parseSafeInteger(raw.p2pMaxMessages, 1) ?? DEFAULT_CONFIG.p2pMaxMessages,
 			stallTimeoutMs: parseStallTimeoutMs(raw.stallTimeoutMs) ?? DEFAULT_CONFIG.stallTimeoutMs,
 		};
 	} catch {
@@ -205,6 +207,8 @@ export function loadConfig(cwd: string = process.cwd()): OrchestratorConfig {
 			forwardParentPrompt: DEFAULT_CONFIG.forwardParentPrompt,
 			modelOverrides: { ...DEFAULT_CONFIG.modelOverrides },
 			maxTurns: DEFAULT_CONFIG.maxTurns,
+			p2p: DEFAULT_CONFIG.p2p,
+			p2pMaxMessages: DEFAULT_CONFIG.p2pMaxMessages,
 		};
 	}
 }
