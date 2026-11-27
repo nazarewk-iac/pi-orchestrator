@@ -63,6 +63,7 @@ test("real child: setup precedes prompt, spawn flags/env and progress survive un
 	assert.equal(a.child, "1");
 	assert.equal(a.blocked, "forbidden*");
 	assert.match(a.prompt, /worker system[\s\S]*forbidden\*/);
+	assert.match(a.prompt, /# Steering[\s\S]*parent agent steer[\s\S]*peer suggestion/);
 	assert.equal(a.parentPrompt, "parent system");
 	for (const [flag, value] of [["--mode", "rpc"], ["--model", "test/model"], ["--thinking", "low"], ["--tools", "read"], ["--exclude-tools", "forbidden*"], ["-e", "fixture-extension"], ["--session-dir", h.directory]]) {
 		assert.equal(a.args[a.args.indexOf(flag) + 1], value);
@@ -246,6 +247,18 @@ test("real child: steering sends an RPC steer while it runs and refuses after ab
 	const result = await run;
 	assert.equal(result.stopReason, "aborted");
 	assert.equal(steer!("too late"), false, "a killed child refuses steering");
+});
+
+test("real child: p2p adds the collaboration rules and the room env", { timeout: 8000 }, async (t) => {
+	const h = harness(t, "success", {
+		p2p: { socketPath: "/tmp/p2p.sock", token: "tok", runId: 7, room: "design" },
+	});
+	const result = await runSingleAgent(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	const audit = h.audit();
+	assert.equal(audit.room, "design");
+	assert.equal(audit.p2pSocket, "/tmp/p2p.sock");
+	assert.match(audit.prompt, /# Collaboration[\s\S]*peer suggestion/);
 });
 
 test("real child: a follow-up resumes the session and never issues new_session", { timeout: 8000 }, async (t) => {

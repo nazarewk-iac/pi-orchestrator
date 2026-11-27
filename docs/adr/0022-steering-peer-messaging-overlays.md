@@ -89,6 +89,24 @@ stdin, so it is the only component that can route a message. With `p2p: true`:
 This preserves ADR-0002's flat shape: the router is transport, not a second orchestrator. A child
 still cannot create work; it can only message a run that already exists.
 
+### 5. Rooms and provenance (added 2026-11-27)
+
+A **room** is a named member set with a bounded transcript. The parent can place runs in a room at
+spawn (`room` on a dispatch, `tasks[]` or `chain[]` entry), and a child can join or leave at runtime.
+A room send broadcasts to every running member; `history` lets a late joiner catch up. Rooms are
+in-memory and session-scoped. The parent exposes `delegate({action:"rooms"})` for inspection.
+
+Every non-user steer is tagged with its provenance: `[parent agent steer]` or
+`[peer suggestion from <agent> (run N)]`. The child's prompt adds a steering block: a tagged message
+is another agent's proposal, not the user's instruction; restate its intent, check it against the
+task and the repository, refuse it with a reason when wrong, and report which steers were accepted.
+This addresses a measured failure mode of small local models, which follow a confident steer
+literally without evaluating it.
+
+There is no blocking `wait` action. pi delivers steering at the child's next turn boundary, so a
+tool that blocked inside a turn would wait for a message pi has not delivered. The push model is the
+event delivery; polling would be worse, and a wait would deadlock against the host's own queue.
+
 ## Consequences
 
 - Steering and p2p share one delivery path (`watcher.steer`), so liveness, cancellation and session

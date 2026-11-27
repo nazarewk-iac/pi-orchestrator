@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `delegate({action:"follow-up", runId|sessionId, task})` continues a live child as steering, or resumes a finished child in its own pi session. Session identity survives delivery confirmation.
 - Per-dispatch agent overlays: `model`, `thinking`, `tools`, `blockTools`, `maxTurns`, `systemPrompt` on a single dispatch and on each `tasks[]`/`chain[]` entry. `systemPrompt` replaces the agent body.
 - Opt-in peer messaging (`p2p`, default `false`): a parent-hosted Unix-socket router and a child-side `talk` tool let subagents message each other. Delivery is asynchronous steering, bounded by `p2pMaxMessages` (default 20) per sender.
+- Peer **chat rooms**: `talk` can join/leave/list/history a named room; a room send broadcasts to every running member. A `room` field on a single dispatch or on `tasks[]`/`chain[]` entries places runs in the same room at spawn. The parent can inspect rooms with `delegate({action:"rooms"})`.
+- **Steer provenance**: parent steering is tagged `[parent agent steer]` and peer messages `[peer suggestion from <agent> (run N)]`. The child prompt now tells it these are another agent's proposals, not the user's instructions; it must restate the intent, check it against the task and the repo, and refuse a wrong steer with a reason.
 
 ## [0.11.0] - 2026-10-26
 

@@ -67,11 +67,52 @@ With `"p2p": true` in the config, every child gets a `talk` tool:
 { action: "send", to: 12, message: "Check the schema I just changed." }
 ```
 
-The parent forwards the message to run 12 as steering, prefixed with the sender's run id. The reply
-arrives later as a steering message in the sender's context. Delivery is asynchronous on purpose:
-no request/response correlation, no A-waits-B deadlock. `p2pMaxMessages` (default 20) bounds what one
-run may send; turn budgets still bound the run. The router is a session-scoped Unix socket in a 0700
-directory, and every request carries the session token.
+The parent forwards the message to run 12 as steering, tagged
+`[peer suggestion from scout (run 1)]`. The reply arrives later as a steering message in the
+sender's context. Delivery is asynchronous on purpose: no request/response correlation, no
+A-waits-B deadlock. `p2pMaxMessages` (default 20) bounds what one run may send; turn budgets still
+bound the run. The router is a session-scoped Unix socket in a 0700 directory, and every request
+carries the session token.
+
+### Rooms
+
+A room is a named set of runs with a bounded transcript. Put selected runs in one room at spawn:
+
+```js
+{ tasks: [
+  { agent: "planner", task: "Propose the schema.", room: "design" },
+  { agent: "reviewer", task: "Review the schema proposal.", room: "design" }
+] }
+```
+
+A child can also manage rooms itself:
+
+```js
+{ action: "rooms" }                               // names, members, message counts
+{ action: "join", room: "design" }
+{ action: "history", room: "design", limit: 20 }  // catch up after joining late
+{ action: "send", room: "design", message: "I changed the nullability rule." }
+```
+
+A room send reaches every running member except the sender; queued or settled members are reported
+as skipped. Rooms live in the parent process and die with the session. The parent can inspect them
+with `delegate({action:"rooms"})` and `delegate({action:"rooms", room:"design"})`.
+
+There is deliberately no blocking `wait`: pi delivers a steer at the child's next turn boundary, so
+a tool that waited inside a turn would wait for a message that pi has not delivered yet. The push
+model already removes polling; the child ends its turn and the next steer starts a new one.
+
+### Provenance
+
+| tag | source | how the child should treat it |
+| --- | --- | --- |
+| none | the user (task prompt, a human typing in the child's own pane) | as the instruction |
+| `[parent agent steer]` | the orchestrator that assigned the task | a proposal about scope and direction; evaluate it, refuse with reasons if wrong |
+| `[peer suggestion from <agent> (run N)]` | another subagent | advice, often uninformed about the child's full context; verify before acting |
+
+The child prompt requires it to restate a steer's intent, check it against the task and the repo, and
+say which steers it accepted or rejected in the final answer. Small local models need this most:
+without it they follow a confident steer literally.
 
 Single and parallel dispatches return run ids after admission by default; outcomes arrive in the parent conversation automatically. **Accepted means owned, not necessarily started:** the run may be queued. Keep working or end the turn; do not poll for completion.
 

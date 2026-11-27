@@ -14,6 +14,8 @@ const audit = {
 	parentPrompt: parentFile ? fs.readFileSync(parentFile, "utf8") : undefined,
 	child: process.env.PI_ORCHESTRATOR_CHILD,
 	blocked: process.env.PI_ORCHESTRATOR_BLOCKED_TOOLS,
+	room: process.env.PI_ORCHESTRATOR_ROOM,
+	p2pSocket: process.env.PI_ORCHESTRATOR_P2P_SOCKET,
 };
 const save = () => fs.writeFileSync(auditFile, JSON.stringify(audit));
 const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);

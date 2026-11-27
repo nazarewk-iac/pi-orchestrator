@@ -72,6 +72,17 @@ A dispatch is not a fire-and-forget queue with one answer:
 - `{action:"follow-up", runId, task}` continues a **finished** child in its own pi session (`--session`, no `new_session`), or steers a live one. The follow-up is a new run with the normal delivery.
 - With `p2p: true`, every child gets a `talk` tool: `{action:"list"}` shows live peers, `{action:"send", to, message}` messages one. The parent routes it as steering; the reply arrives later in the sender's context. No blocking, no deadlock, `p2pMaxMessages` bounds the loop.
 
+Rooms group selected runs. Pass `room: "design"` on a dispatch (or on each `tasks[]`/`chain[]`
+entry) to place those runs in one room at spawn; a child can also `join` a room itself. A room send
+broadcasts to every running member, and `history` lets a late joiner catch up. The parent can list
+rooms and read a transcript with `{action:"rooms"}`.
+
+Every steer carries its provenance: parent steering is tagged `[parent agent steer]`, peer messages
+`[peer suggestion from <agent> (run N)]`. The child prompt treats both as proposals from an agent,
+not as instructions from the user: restate the intent, check it against the task and the repository,
+and refuse a wrong steer with a reason. This matters most for small local models, which otherwise
+follow a confident steer literally.
+
 Per-dispatch overlays change capability without a new agent file: `model`, `thinking`, `tools`,
 `blockTools`, `maxTurns` and `systemPrompt` on a single dispatch or on each `tasks[]`/`chain[]`
 entry. A prompt changes behaviour; these fields change the model, window, toolset and budget.

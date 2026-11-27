@@ -627,7 +627,7 @@ test("buildDelegateParams: empty fleet omits the enum (free-form, no empty-enum 
 
 test("buildDelegateParams: discovery/control actions include steering, follow-up and explicit Result retry", () => {
 	const params = buildDelegateParams(FLEET);
-	assert.deepEqual((params.properties.action as any).enum, ["list", "sessions", "status", "cancel", "steer", "follow-up", "retry-delivery"]);
+	assert.deepEqual((params.properties.action as any).enum, ["list", "sessions", "status", "cancel", "steer", "follow-up", "rooms", "retry-delivery"]);
 });
 
 test("agentNameParam: description carries the valid names so models without enum support still see them", () => {
@@ -1810,7 +1810,7 @@ test("steer delivers to a live run, then refuses it after settlement with a foll
 	const runId = accepted.details.accepted[0].runId;
 	const delivered = await h.execute({ action: "steer", runId, message: "focus on auth only" });
 	assert.equal(delivered.isError, undefined);
-	assert.deepEqual(h.calls[0].steers, ["focus on auth only"]);
+	assert.deepEqual(h.calls[0].steers, ["[parent agent steer] focus on auth only"]);
 	h.resolveRun(); await h.drain();
 	const late = await h.execute({ action: "steer", runId, message: "too late" });
 	assert.equal(late.isError, true);
@@ -1844,7 +1844,7 @@ test("follow-up on a live run steers instead of spawning a second run", async ()
 	const follow = await h.execute({ action: "follow-up", runId, task: "also read the tests" });
 	assert.match(follow.content[0].text, /still live|steering/i);
 	assert.equal(h.calls.length, 1);
-	assert.deepEqual(h.calls[0].steers, ["also read the tests"]);
+	assert.deepEqual(h.calls[0].steers, ["[parent agent steer] also read the tests"]);
 });
 
 test("follow-up by sessionId requires the agent name", async () => {
@@ -1902,6 +1902,17 @@ test("invalid inline overrides are rejected before admission", async () => {
 		assert.equal(out.isError, true, JSON.stringify(bad));
 	}
 	assert.equal(h.calls.length, 0);
+});
+
+test("a dispatch room reaches the child endpoint and the parent can list it", async () => {
+	const h = dispatchHarness(null, { getP2p: () => true });
+	await h.execute({ agent: "scout", task: "join the design room", room: "design" });
+	assert.equal(h.calls[0].p2p?.room, "design");
+	const listed = await h.execute({ action: "rooms" });
+	assert.match(listed.content[0].text, /design/);
+	const history = await h.execute({ action: "rooms", room: "design" });
+	assert.match(history.content[0].text, /no messages/);
+	await h.emit("session_shutdown");
 });
 
 test("p2p passes the router endpoint to the child only when the config enables it", async () => {
