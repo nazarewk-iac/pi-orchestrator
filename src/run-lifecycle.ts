@@ -79,6 +79,9 @@ export interface RunWatcher {
 	start(input: RunWatcherStartInput): RunHandle;
 	/** Reserve the entire batch before any member's start function is called. */
 	startMany(inputs: RunWatcherStartInput[]): RunHandle[];
+	/** Re-evaluate admission against the current limits: after a mid-session
+	 *  maxConcurrency raise, this starts queued runs without accepting new work. */
+	pump(): void;
 	entries(): Array<AcceptedRun & { elapsedMs: number; deliveryError?: string }>;
 	snapshot(): RunningTask[];
 	cancel(runId: number): { ok: true } | { ok: false; error: string };
@@ -352,6 +355,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		},
 		start: (input) => startMany([input])[0],
 		startMany,
+		pump: () => { drain(); },
 		entries: () => [...records.values()].filter((r) => !r.aborted).map((r) => ({
 			runId: r.input.runId, agent: r.input.agent, task: r.input.task, mode: r.input.mode,
 			state: r.state, elapsedMs: Math.max(0, deps.now() - r.acceptedAt), deliveryError: r.deliveryError,

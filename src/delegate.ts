@@ -290,6 +290,12 @@ export function abortActiveRuns(): void {
 	activeWatcher?.abortAll();
 }
 
+/** Re-run admission against the live limits, so a per-session concurrency raise
+ *  starts queued children immediately instead of waiting for the next settle. */
+export function pumpActiveRuns(): void {
+	activeWatcher?.pump();
+}
+
 const NL = String.fromCharCode(10);
 
 /** One RPC response line from a child (rpc.md): `{ id, type: "response",

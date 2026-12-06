@@ -530,3 +530,19 @@ test("stale lease cleanup cannot consume a new run reusing an aborted id", async
 	next.settle(); await fresh.result; fresh.commit();
 	assert.equal(h.watcher.entries().length, 0);
 });
+
+test("pump admits queued runs when maxConcurrency is raised mid-session", async () => {
+	// The per-session `/orchestrator-concurrency` path: the limits closure is live, and a
+	// raise must start already-queued children without waiting for the next settle.
+	const limits = { maxConcurrency: 1, maxQueuedRuns: 4 };
+	const h = makeWatcher({ limits: () => ({ ...limits }) });
+	const a = h.startManual({ runId: 1 });
+	const b = h.startManual({ runId: 2, mode: "parallel" });
+	assert.deepEqual(h.watcher.entries().map((r) => r.state), ["running", "queued"]);
+	limits.maxConcurrency = 2;
+	h.watcher.pump();
+	assert.equal(b.started(), true, "pump admitted the queued child immediately");
+	b.settle();
+	a.settle();
+	await h.finishAll();
+});

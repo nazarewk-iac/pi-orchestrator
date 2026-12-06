@@ -19,6 +19,7 @@ import {
 	effectiveKeepTools,
 	getConfigPath,
 	loadConfig,
+	readConfig,
 	parseThinkingLevel,
 	saveConfig,
 	toolIsKept,
@@ -89,6 +90,45 @@ test("loadConfig: run limits accept safe integers up to MAX_SAFE_INTEGER and que
 		});
 	}
 	withConfigFile({ maxQueuedRuns: 0 }, () => assert.equal(loadConfig().maxQueuedRuns, 0));
+
+// ── PI_ORCHESTRATOR_MAX_CONCURRENCY: per-session override (never persisted) ──
+
+function withConcurrencyEnv(value: string | undefined, fn: () => void): void {
+	const prev = process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY;
+	if (value === undefined) delete process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY;
+	else process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY = value;
+	try {
+		fn();
+	} finally {
+		if (prev === undefined) delete process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY;
+		else process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY = prev;
+	}
+}
+
+test("loadConfig: env override wins over the file for this process only", () => {
+	withConfigFile({ maxConcurrency: 2 }, () => {
+		withConcurrencyEnv("6", () => assert.equal(loadConfig().maxConcurrency, 6));
+		withConcurrencyEnv(undefined, () => assert.equal(loadConfig().maxConcurrency, 2));
+	});
+});
+
+test("loadConfig: invalid env values fall back to the file, no coercion", () => {
+	withConfigFile({ maxConcurrency: 3 }, () => {
+		for (const bad of ["0", "-2", "1.5", "six", ""]) {
+			withConcurrencyEnv(bad, () => assert.equal(loadConfig().maxConcurrency, 3, `env=${JSON.stringify(bad)}`));
+		}
+	});
+});
+
+test("applyConcurrencyEnv: the returned config is fresh — the file object is not mutated", () => {
+	withConfigFile({ maxConcurrency: 2 }, () => {
+		withConcurrencyEnv("5", () => {
+			const cfg = loadConfig();
+			assert.equal(cfg.maxConcurrency, 5);
+			assert.equal(readConfig(process.cwd()).maxConcurrency, 2, "readConfig stays the file truth");
+		});
+	});
+});
 });
 
 test("saveConfig: run limits survive comment-preserving round trips, including a disabled queue", () => {

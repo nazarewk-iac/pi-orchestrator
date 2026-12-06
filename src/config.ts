@@ -145,6 +145,21 @@ function parseBuiltinFleet(value: unknown): OrchestratorConfig["builtinFleet"] |
 }
 
 export function loadConfig(cwd: string = process.cwd()): OrchestratorConfig {
+	return applyConcurrencyEnv(readConfig(cwd));
+}
+
+/** Per-session override: `PI_ORCHESTRATOR_MAX_CONCURRENCY` wins over the file for THIS
+ *  process only — it is never written back, so sibling sessions and the checkout's shared
+ *  `.pi` file keep the file value. Invalid values are ignored (the file answers). */
+export function applyConcurrencyEnv(cfg: OrchestratorConfig): OrchestratorConfig {
+	const raw = process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY;
+	if (raw === undefined || raw.trim() === "") return cfg;
+	if (!/^\d+$/.test(raw.trim())) return cfg; // digits only: no "1.5"/"-2"/"6x" coercion
+	const n = Number.parseInt(raw.trim(), 10);
+	return Number.isSafeInteger(n) && n >= 1 ? { ...cfg, maxConcurrency: n } : cfg;
+}
+
+export function readConfig(cwd: string): OrchestratorConfig {
 	try {
 		const text = readConfigText(getConfigPath(cwd));
 		if (text === null) throw new Error("no config file");

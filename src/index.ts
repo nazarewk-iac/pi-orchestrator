@@ -29,13 +29,14 @@ import {
 	toolMatchesAnyMatcher,
 	getConfigPath,
 	loadConfig,
+	readConfig,
 	saveConfig,
 	BUILTIN_TOOL_NAMES,
 	type DiscoveredTool,
 	type OrchestratorConfig,
 } from "./config.ts";
 import * as fs from "node:fs";
-import { abortActiveRuns, clearFleetWidget, fleetStatsSnapshot, fleetTasksSnapshot, livePeekRuns, recentPeekRuns, resetFleetStats, hasRunningTasks, idleFleetWidgetLines, registerDelegateTool, type DelegateDeps } from "./delegate.ts";
+import { abortActiveRuns, clearFleetWidget, fleetStatsSnapshot, fleetTasksSnapshot, livePeekRuns, recentPeekRuns, resetFleetStats, hasRunningTasks, idleFleetWidgetLines, pumpActiveRuns, registerDelegateTool, type DelegateDeps } from "./delegate.ts";
 import { createFleetPanel, renderFleetPanel } from "./fleet-panel.ts";
 import { entryLabel, formatPeekCommand, peekEntries, peekInvocation } from "./runs-peek.ts";
 import { buildPolicy } from "./policy.ts";
@@ -645,6 +646,45 @@ ${policyCache.get()}` };
 		handler: async (_args: string, ctx: any) => {
 			if (ctx?.ui) lastUi = ctx.ui;
 			setEngaged(!engaged, ctx);
+		},
+	});
+
+	// Per-session concurrency: the file sets the default, this overrides it for the live
+	// session only — never persisted, so sibling sessions in the same checkout are untouched.
+	// The delegate reads `() => config` through the watcher's limits(), so the change lands
+	// on the next admission; pump() starts already-queued children immediately on a raise.
+	pi.registerCommand("orchestrator-concurrency", {
+		description: "Live subagent limit: /orchestrator-concurrency [show|<n>|reset] (this session only)",
+		handler: async (args: string, ctx: any) => {
+			if (ctx?.ui) lastUi = ctx.ui;
+			const arg = String(args ?? "").trim().toLowerCase();
+			const fileValue = readConfig(configCwd).maxConcurrency;
+			const envValue = Number.parseInt(process.env.PI_ORCHESTRATOR_MAX_CONCURRENCY ?? "", 10);
+			const source = config.maxConcurrency === envValue && Number.isSafeInteger(envValue) && envValue > 0
+				? "env PI_ORCHESTRATOR_MAX_CONCURRENCY"
+				: config.maxConcurrency !== fileValue ? "session override" : "file";
+			if (arg === "" || arg === "show" || arg === "status") {
+				ctx?.ui?.notify(`subagents: ${config.maxConcurrency} concurrent (from ${source}; file ${fileValue}, queue ${config.maxQueuedRuns})`, "info");
+				return;
+			}
+			if (arg === "reset") {
+				config.maxConcurrency = fileValue;
+				pumpActiveRuns();
+				ctx?.ui?.notify(`orchestrator: concurrency back to the file value (${fileValue}) for this session`, "info");
+				return;
+			}
+			const n = Number.parseInt(arg, 10);
+			if (!Number.isSafeInteger(n) || n < 1 || n > 32) {
+				ctx?.ui?.notify("usage: /orchestrator-concurrency [show|<1..32>|reset]", "warning");
+				return;
+			}
+			const was = config.maxConcurrency;
+			config.maxConcurrency = n;
+			pumpActiveRuns();
+			ctx?.ui?.notify(
+				`orchestrator: this session runs at most ${n} subagents at once (was ${was}; not saved — the file stays ${fileValue})`,
+				"info",
+			);
 		},
 	});
 
