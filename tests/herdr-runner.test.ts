@@ -217,6 +217,23 @@ test("herdr runner: failed agent start is reported and cleans up the pane", asyn
 	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
 });
 
+test("herdr runner: retries agent start while the new pane shell initializes", async (t) => {
+	const h = herdrHarness(t, "start-busy-once");
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	const starts = h.log().filter((e) => e.args[0] === "agent" && e.args[1] === "start");
+	assert.ok(starts.length >= 3, `expected retries, got ${starts.length}`);
+});
+
+test("herdr runner: a working agent survives wait timeouts during long tool work", async (t) => {
+	const h = herdrHarness(t, "working-then-result", { stallTimeoutMs: 100 });
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	const waits = h.log().filter((e) => e.args[0] === "agent" && e.args[1] === "wait");
+	assert.ok(waits.length >= 4, `expected repeated waits, got ${waits.length}`);
+});
+
 test("herdr runner: abort closes the pane and returns an aborted result", async (t) => {
 	const controller = new AbortController();
 	const h = herdrHarness(t, "cancel", { signal: controller.signal });

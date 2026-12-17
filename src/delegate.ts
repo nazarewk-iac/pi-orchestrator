@@ -1814,15 +1814,34 @@ async function herdrAgentStart(
 	timeoutMs: number,
 ): Promise<any> {
 	const clamped = Math.min(300_000, Math.max(1_000, timeoutMs));
-	const result = await runHerdrCommand(
-		["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", String(clamped), "--", ...piArgs],
-		{ timeoutMs: clamped + 10_000 },
-	);
-	const agent = result?.agent ?? result;
-	if (!agent || typeof agent !== "object") {
-		throw new HerdrCommandError("herdr agent start returned no agent", "bad_response");
+	// A freshly split pane can take longer than Herdr's own 2 s CLI retry window to
+	// finish spawning its shell under load, so retry the busy/unavailable response
+	// here for the caller's start budget instead of failing the whole run.
+	const deadline = Date.now() + Math.max(15_000, clamped);
+	let lastError: unknown;
+	for (;;) {
+		try {
+			const result = await runHerdrCommand(
+				["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", String(clamped), "--", ...piArgs],
+				{ timeoutMs: clamped + 10_000 },
+			);
+			const agent = result?.agent ?? result;
+			if (!agent || typeof agent !== "object") {
+				throw new HerdrCommandError("herdr agent start returned no agent", "bad_response");
+			}
+			return agent;
+		} catch (error) {
+			lastError = error;
+			const code = (error as HerdrCommandError)?.code;
+			const message = (error as Error)?.message ?? String(error);
+			const retryable =
+				code === "agent_pane_busy" ||
+				code === "agent_pane_unavailable" ||
+				/not an available shell/i.test(message);
+			if (!retryable || Date.now() >= deadline) throw error;
+			await sleep(250);
+		}
 	}
-	return agent;
 }
 
 async function herdrAgentPrompt(name: string, text: string): Promise<any> {
@@ -2292,6 +2311,12 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 						const revision = info.revision !== undefined ? String(info.revision) : "";
 						if (revision && revision !== lastRevision) {
 							lastRevision = revision;
+							lastActivity = Date.now();
+						}
+						// A working agent is running a turn, including a long tool call
+						// whose pane revision does not change. Only a non-working agent
+						// that stops settling is stalled.
+						if (info.agent_status === "working") {
 							lastActivity = Date.now();
 						}
 						if (info.agent_status === "blocked") {

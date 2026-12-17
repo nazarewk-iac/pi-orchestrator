@@ -95,6 +95,13 @@ if (group === "pane" && command === "close") {
 if (group === "agent" && command === "start") {
 	if (scenario === "start-fail") fail("agent_not_ready", "simulated start failure");
 	const state = readState();
+	if (scenario === "start-busy-once") {
+		state.startAttempts = (state.startAttempts || 0) + 1;
+		writeState(state);
+		if (state.startAttempts < 3) {
+			fail("agent_pane_busy", `agent target pane ${state.paneId || "w9:p2"} is not an available shell`);
+		}
+	}
 	state.name = rest[0];
 	state.status = "idle";
 	state.revision = 1;
@@ -107,15 +114,20 @@ if (group === "agent" && command === "prompt") {
 	const state = readState();
 	state.prompts = (state.prompts || 0) + 1;
 	state.revision = (state.revision || 1) + 1;
-	if (scenario === "success") {
+	if (scenario === "success" || scenario === "start-busy-once") {
 		state.status = "idle";
 		writeResult(state, "worker done");
 	} else if (scenario === "blocked") {
 		state.status = "blocked";
 	} else if (scenario === "no_result") {
 		state.status = "working";
-	} else if (scenario === "timeout" || scenario === "cancel") {
+	} else if (scenario === "working-then-result") {
 		state.status = "working";
+	} else if (scenario === "cancel") {
+		state.status = "working";
+	} else if (scenario === "timeout") {
+		// Not working: an unknown/stuck pane with no result must still time out.
+		state.status = "unknown";
 	} else {
 		state.status = "idle";
 	}
@@ -131,6 +143,18 @@ if (group === "agent" && command === "wait") {
 	const state = readState();
 	if (scenario === "timeout" || scenario === "cancel") {
 		setTimeout(() => fail("timeout", "timed out waiting for agent status"), 50);
+	} else if (scenario === "working-then-result") {
+		state.waitCount = (state.waitCount || 0) + 1;
+		if (state.waitCount < 4) {
+			writeState(state);
+			setTimeout(() => fail("timeout", "timed out waiting for agent status"), 50);
+		} else {
+			writeResult(state, "worker done after long work");
+			state.status = "idle";
+			writeState(state);
+			emit({ type: "agent_info", agent: agentInfo(state) });
+			process.exit(0);
+		}
 	} else {
 		if (scenario === "no_result") {
 			state.status = "idle";
