@@ -2007,7 +2007,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			return returned;
 		},
 		onIdle: () => deps.onIdle(),
-		onSettled: (result) => {
+		onSettled: (result, durationMs) => {
 			recentPeek.unshift({
 				key: `done:${result.agent}:${recentPeek.length}:${Date.now()}`,
 				agent: result.agent,
@@ -2020,7 +2020,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			if (recentPeek.length > RECENT_PEEK_LIMIT) recentPeek.length = RECENT_PEEK_LIMIT;
 			sessionStats.record(
 				result.agent,
-				{ input: result.usage.input, output: result.usage.output, contextTokens: result.usage.contextTokens, turns: result.usage.turns },
+				{ input: result.usage.input, output: result.usage.output, contextTokens: result.usage.contextTokens, turns: result.usage.turns, durationMs },
 				isFailedResult(result),
 				result.errorMessage,
 			);

@@ -32,13 +32,17 @@ export function renderFleetPanel(
 	const rows: FleetPanelRow[] = [];
 	let groups: FleetPanelRow[][];
 	const statFor = (name: string) => stats?.perAgent[name];
+	// Output tokens per second over the time the runs actually ran. A run that waited in the queue
+	// must not look slow, so the duration excludes queue time (session-stats carries it that way).
+	const rate = (stat: { output: number; durationMs: number }): string =>
+		stat.durationMs > 0 && stat.output > 0 ? ` · ${(stat.output / (stat.durationMs / 1000)).toFixed(1)} t/s` : "";
 	const statLine = (name: string): FleetPanelRow[] | undefined => {
 		const stat = statFor(name);
 		if (!stat || stat.runs === 0) return undefined;
 		const failed = stat.failed > 0;
 		return [
 			{ text: `${name} · ${stat.runs} run${stat.runs === 1 ? "" : "s"}${failed ? `, ${stat.failed} failed` : ""}`, role: failed ? "caution" : "primary" },
-			{ text: `↑${formatTokens(stat.input)} ↓${formatTokens(stat.output)} · turn ${stat.turns}`, role: "muted" },
+			{ text: `↑${formatTokens(stat.input)} ↓${formatTokens(stat.output)} · turn ${stat.turns}${rate(stat)}`, role: "muted" },
 		];
 	};
 	if (tasks.length === 0) {
@@ -48,7 +52,7 @@ export function renderFleetPanel(
 		const idleTotals = stats?.totals;
 		if (idleTotals && idleTotals.runs > 0) {
 			groups.push([{
-				text: `session · ${idleTotals.runs} run${idleTotals.runs === 1 ? "" : "s"} · ↑${formatTokens(idleTotals.input)} ↓${formatTokens(idleTotals.output)}${idleTotals.failed ? ` · ${idleTotals.failed} failed` : ""}`,
+				text: `session · ${idleTotals.runs} run${idleTotals.runs === 1 ? "" : "s"} · ↑${formatTokens(idleTotals.input)} ↓${formatTokens(idleTotals.output)}${rate(idleTotals)}${idleTotals.failed ? ` · ${idleTotals.failed} failed` : ""}`,
 				role: idleTotals.failed ? "caution" : "accent",
 			}]);
 		}
@@ -74,7 +78,7 @@ export function renderFleetPanel(
 	const totals = stats?.totals;
 	if (tasks.length > 0 && totals && totals.runs > 0) {
 		groups = [...groups, [{
-			text: `session · ${totals.runs} run${totals.runs === 1 ? "" : "s"} · ↑${formatTokens(totals.input)} ↓${formatTokens(totals.output)}`,
+			text: `session · ${totals.runs} run${totals.runs === 1 ? "" : "s"} · ↑${formatTokens(totals.input)} ↓${formatTokens(totals.output)}${rate(totals)}`,
 			role: "dim",
 		}]];
 	}

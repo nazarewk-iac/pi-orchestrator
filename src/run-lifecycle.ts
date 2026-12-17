@@ -45,7 +45,7 @@ export interface RunWatcherDeps {
 	now(): number;
 	onChange?(): void;
 	/** Exactly once per run, after the outcome is final (for session accounting). */
-	onSettled?(result: SingleResult): void;
+	onSettled?(result: SingleResult, durationMs?: number): void;
 	limits?(): { maxConcurrency: number; maxQueuedRuns: number };
 }
 export interface RunWatcherStartInput {
@@ -118,6 +118,8 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		cancelled: boolean;
 		aborted: boolean;
 		started: boolean;
+		/** When the run left the queue, so throughput excludes waiting. */
+		startedAt?: number;
 		settled: boolean;
 		progress: RunProgress;
 		deliveryId: string;
@@ -230,7 +232,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			flush();
 		}
 		record.resolve(result);
-		try { deps.onSettled?.(record.outcome); } catch { /* Accounting must never break a run. */ }
+		try { deps.onSettled?.(record.outcome, Math.max(0, deps.now() - (record.startedAt ?? record.acceptedAt))); } catch { /* Accounting must never break a run. */ }
 		drain();
 		publish();
 	}
@@ -242,6 +244,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 				const record = records.get(queue.shift()!);
 				if (!record || record.settled || record.aborted) continue;
 				record.started = true;
+				record.startedAt = deps.now();
 				record.state = "running";
 				active++;
 				try {

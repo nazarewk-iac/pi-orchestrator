@@ -8,7 +8,7 @@ test("session stats: accumulates per agent and totals, flags failures", () => {
 	stats.record("scout", { input: 3000, output: 300, contextTokens: 9000, turns: 3 }, true, "boom");
 	const snap = stats.snapshot();
 	assert.deepEqual(snap.perAgent.scout, {
-		runs: 2, failed: 1, input: 4000, output: 400, turns: 5, lastContextTokens: 9000, lastError: "boom",
+		runs: 2, failed: 1, input: 4000, output: 400, turns: 5, durationMs: 0, lastContextTokens: 9000, lastError: "boom",
 	});
 	assert.equal(snap.totals.runs, 2);
 	assert.equal(snap.totals.input, 4000);

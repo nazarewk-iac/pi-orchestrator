@@ -14,6 +14,12 @@ export interface AgentStat {
 	input: number;
 	output: number;
 	turns: number;
+	/**
+	 * Wall time the runs spent RUNNING, queue time excluded. Divided into `output` it gives the
+	 * throughput the panel reports, so the orchestrator can see what its fleet actually spent
+	 * rather than only how many tokens moved.
+	 */
+	durationMs: number;
 	/** Context size of the most recent run, a rough "how big are these tasks". */
 	lastContextTokens: number;
 	lastError?: string;
@@ -29,6 +35,7 @@ export interface RunUsage {
 	output?: number;
 	contextTokens?: number;
 	turns?: number;
+	durationMs?: number;
 }
 
 export interface SessionStats {
@@ -39,7 +46,7 @@ export interface SessionStats {
 	reset(): void;
 }
 
-const emptyStat = (): AgentStat => ({ runs: 0, failed: 0, input: 0, output: 0, turns: 0, lastContextTokens: 0 });
+const emptyStat = (): AgentStat => ({ runs: 0, failed: 0, input: 0, output: 0, turns: 0, durationMs: 0, lastContextTokens: 0 });
 
 const addInto = (target: AgentStat, source: AgentStat): void => {
 	target.runs += source.runs;
@@ -47,6 +54,7 @@ const addInto = (target: AgentStat, source: AgentStat): void => {
 	target.input += source.input;
 	target.output += source.output;
 	target.turns += source.turns;
+	target.durationMs += source.durationMs;
 	target.lastContextTokens = Math.max(target.lastContextTokens, source.lastContextTokens);
 	if (source.lastError !== undefined) target.lastError = source.lastError;
 };
@@ -70,6 +78,7 @@ export function createSessionStats(): SessionStats {
 			stat.input += usage.input ?? 0;
 			stat.output += usage.output ?? 0;
 			stat.turns += usage.turns ?? 0;
+			stat.durationMs += usage.durationMs ?? 0;
 			const ctx = usage.contextTokens ?? 0;
 			if (ctx > 0) stat.lastContextTokens = ctx;
 			if (error) stat.lastError = error;
