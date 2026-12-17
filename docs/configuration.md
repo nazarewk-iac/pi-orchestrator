@@ -195,6 +195,26 @@ See [dispatch modes and examples](usage.md#dispatch-modes) for tool calls.
 - The per-call `async` parameter always overrides this default; chains are always blocking regardless.
 - The delegate tool description and the policy text are generated from this value, so the model's instructions always match the configured behavior.
 
+## Delegate backend (Herdr panes)
+
+`delegateBackend` chooses where a subagent runs:
+
+```jsonc
+{
+  "delegateBackend": "auto" // "auto" | "herdr" | "rpc"; default "auto"
+}
+```
+
+- **`auto` (default):** inside a Herdr-managed pane (`HERDR_ENV=1` and `HERDR_PANE_ID`), each dispatch starts a real interactive Pi session in a sibling Herdr pane; outside Herdr it uses the hidden `pi --mode rpc` child process.
+- **`herdr`:** the same pane backend, with the same mandatory RPC fallback outside Herdr.
+- **`rpc`:** always use the hidden RPC child process.
+
+`PI_ORCHESTRATOR_DELEGATE_BACKEND` overrides this setting for one process (`auto`, `herdr`, or `rpc`) and is never persisted. Invalid values fall back to the file value.
+
+The pane backend keeps the same agent definition, model, thinking level, tools, blocked tools, child extensions, system prompt, parent-prompt forwarding, persistent sessions, and p2p settings as the RPC backend. The child writes its final report and usage metadata to a result file (via `PI_ORCHESTRATOR_RESULT_FILE`); the parent reads that file, never the terminal screen.
+
+Pane lifecycle: a pane closes when the report is captured, on failure, timeout, cancellation, or parent session shutdown. A child that becomes `blocked` is returned as a `blocked` result and its pane stays open so a human can inspect it (`herdr agent read <name>`) and answer it (`herdr agent send-keys <name> <key>`) or close it (`herdr pane close <pane_id>`). If the parent process is killed abruptly, the Herdr server keeps the pane alive (server-owned by design); close it with `herdr pane close <pane_id>`.
+
 ## Customizing the builtin fleet
 
 Include the fleet shipped with the extension: **scout** (read-only recon), **planner** (read-only planning), **worker** (general-purpose, full tools), **reviewer** (read-only + shell). User and project agents always shadow builtins by name.

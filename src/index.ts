@@ -36,7 +36,8 @@ import {
 	type OrchestratorConfig,
 } from "./config.ts";
 import * as fs from "node:fs";
-import { abortActiveRuns, clearFleetWidget, fleetStatsSnapshot, fleetTasksSnapshot, livePeekRuns, recentPeekRuns, resetFleetStats, hasRunningTasks, idleFleetWidgetLines, pumpActiveRuns, registerDelegateTool, type DelegateDeps } from "./delegate.ts";
+import * as path from "node:path";
+import { abortActiveRuns, clearFleetWidget, fleetStatsSnapshot, fleetTasksSnapshot, livePeekRuns, recentPeekRuns, resetFleetStats, hasRunningTasks, idleFleetWidgetLines, isToolTurn, pumpActiveRuns, registerDelegateTool, type DelegateDeps } from "./delegate.ts";
 import { createFleetPanel, renderFleetPanel } from "./fleet-panel.ts";
 import { entryLabel, formatPeekCommand, peekEntries, peekInvocation } from "./runs-peek.ts";
 import { buildPolicy } from "./policy.ts";
@@ -216,6 +217,95 @@ export function installChildParentPrompt(pi: any): void {
 	});
 }
 
+/**
+ * Child-side result writer for the Herdr pane backend (ADR-0024): the parent
+ * sets PI_ORCHESTRATOR_RESULT_FILE, and this hook writes the child's final
+ * assistant text plus usage/session metadata when the run settles. Best-effort
+ * by design — a failed write never breaks the child session.
+ */
+export function installChildResultWriter(pi: any): void {
+	const resultFile = process.env.PI_ORCHESTRATOR_RESULT_FILE;
+	if (!resultFile) return;
+	let text = "";
+	let lastStopReason: string | undefined;
+	let errorMessage: string | undefined;
+	let model: string | undefined;
+	let turns = 0;
+	let toolTurns = 0;
+	const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0 };
+
+	pi.on("message_end", async (event: any, ctx: any) => {
+		const msg = event?.message;
+		if (!msg || msg.role !== "assistant") return;
+		const parts = Array.isArray(msg.content) ? msg.content : [];
+		const texts = parts
+			.filter((part: any) => part?.type === "text" && typeof part.text === "string")
+			.map((part: any) => part.text);
+		if (texts.length > 0) text = texts.join("\n");
+		if (typeof msg.stopReason === "string") lastStopReason = msg.stopReason;
+		if (typeof msg.errorMessage === "string") errorMessage = msg.errorMessage;
+		if (msg.usage) {
+			usage.input += msg.usage.input || 0;
+			usage.output += msg.usage.output || 0;
+			usage.cacheRead += msg.usage.cacheRead || 0;
+			usage.cacheWrite += msg.usage.cacheWrite || 0;
+			usage.cost += msg.usage.cost?.total || 0;
+			usage.contextTokens = msg.usage.totalTokens || usage.contextTokens;
+		}
+		if (ctx?.model) model = `${ctx.model.provider}/${ctx.model.id}`;
+	});
+	pi.on("turn_end", async (event: any) => {
+		if (event?.message?.role !== "assistant") return;
+		turns++;
+		if (isToolTurn(event.message, event.toolResults)) toolTurns++;
+	});
+	pi.on("agent_settled", async (event: any, ctx: any) => {
+		const aborted = event?.aborted === true;
+		const stopReason = aborted ? "aborted" : lastStopReason ?? "stop";
+		let sessionId: string | undefined;
+		let sessionFile: string | undefined;
+		try {
+			sessionId = ctx?.sessionManager?.getSessionId?.() ?? undefined;
+		} catch {
+			/* ignore */
+		}
+		try {
+			sessionFile = ctx?.sessionManager?.getSessionFile?.() ?? undefined;
+		} catch {
+			/* ignore */
+		}
+		const payload = {
+			version: 1,
+			agent: process.env.PI_ORCHESTRATOR_AGENT,
+			text,
+			aborted,
+			stopReason,
+			errorMessage,
+			sessionId,
+			sessionFile,
+			model,
+			usage: { ...usage, turns, toolTurns },
+			turns,
+			toolTurns,
+			finishedAt: Date.now(),
+		};
+		try {
+			fs.mkdirSync(path.dirname(resultFile), { recursive: true });
+			const tmp = `${resultFile}.tmp-${process.pid}`;
+			fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
+			fs.renameSync(tmp, resultFile);
+		} catch {
+			/* best-effort report file */
+		}
+		const mdPath = resultFile.endsWith(".json") ? resultFile.replace(/\.json$/, ".md") : `${resultFile}.md`;
+		try {
+			fs.writeFileSync(mdPath, text);
+		} catch {
+			/* best-effort human-readable copy */
+		}
+	});
+}
+
 function installChildWatchdog(): void {
 	const parentPid = process.ppid;
 	const die = (reason: string) => {
@@ -312,6 +402,8 @@ export function buildDelegateDeps(getConfig: () => OrchestratorConfig, onIdle: (
 		// Default dispatch mode (orchestrator.jsonc `async`, ADR-0016):
 		// true = fire-and-forget acceptance, false = block for the final result.
 		getAsyncDefault: () => getConfig().async,
+		// Herdr pane backend inside a Herdr-managed pane, RPC elsewhere (ADR-0024).
+		getDelegateBackend: () => getConfig().delegateBackend,
 		// Widget label source of truth: index keeps `config.enabled` in sync with
 		// its `engaged` flag (setEngaged writes both, session_start reloads).
 		getOrchestratorMode: () => (getConfig().enabled ? "engaged" : "auto"),
@@ -338,6 +430,7 @@ export default function (pi: any) {
 		installChildWatchdog();
 		installChildToolGate(pi);
 		installChildParentPrompt(pi);
+		installChildResultWriter(pi);
 		// p2p (ADR-0022): the parent passes the socket, token and run id; with
 		// none of them the tool is not registered at all.
 		registerPeerTool(pi);
