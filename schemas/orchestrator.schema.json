@@ -258,6 +258,29 @@
       "description": "Default delegate dispatch mode. true returns an acceptance immediately and delivers the settled result later; false blocks for the final result. An explicit per-call async overrides this; chains always block regardless.",
       "default": true
     },
+    "delegateBackend": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "type": "string",
+          "const": "herdr"
+        },
+        {
+          "type": "string",
+          "const": "rpc"
+        }
+      ],
+      "description": "How delegate runs a subagent. auto (default) uses a visible Herdr pane when this Pi session runs inside a Herdr pane (HERDR_ENV=1 and HERDR_PANE_ID), and falls back to the hidden RPC child process otherwise. herdr forces the pane backend when inside Herdr and still falls back to RPC outside it. rpc always uses the hidden RPC child process. PI_ORCHESTRATOR_DELEGATE_BACKEND overrides this per process and is never persisted.",
+      "default": "auto",
+      "examples": [
+        "auto",
+        "herdr",
+        "rpc"
+      ]
+    },
     "p2p": {
       "type": "boolean",
       "description": "Peer messaging between subagents (ADR-0022). true gives every child a `talk` tool and lets it message another RUNNING child in the same session; the parent hosts a session-scoped Unix-socket router and loads this extension in the child for the tool. Delivery is asynchronous: the call returns accepted and the reply arrives as a steering message. false (default) removes the tool and the socket.",

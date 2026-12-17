@@ -5,6 +5,7 @@
 ## On this page
 
 - [Dispatch modes](#dispatch-modes)
+- [Visible workers with Herdr](#visible-workers-with-herdr)
 - [Discovery and control actions](#discovery-and-control-actions)
 - [Live-session lifecycle](#live-session-lifecycle)
 - [Event-bus integration (Pi 1.3.0)](#event-bus-integration-pi-130)
@@ -43,6 +44,14 @@ The tool accepts exactly one dispatch shape:
 Overlay fields are `model`, `thinking`, `tools`, `blockTools`, `maxTurns` and `systemPrompt`.
 They apply to that dispatch only; `systemPrompt` replaces the agent body. They are also accepted on
 each `tasks[]` and `chain[]` entry. Invalid values are rejected before any run is admitted.
+
+### Visible workers with Herdr
+
+Start Pi inside a Herdr pane (the `herd` launcher, or `herdr agent start ... --kind pi`) and `delegate` uses visible panes automatically. Each subagent is a real Pi session in a sibling pane; the parent still receives the report through the normal result path. `herdr agent list` shows the fleet and `herdr agent attach <name>` opens a worker's terminal.
+
+Outside Herdr, `delegate` keeps the hidden RPC backend, so a session in Zellij or a plain terminal works unchanged. Set `delegateBackend` to `rpc` to force the hidden backend everywhere; see [configuration](configuration.md#delegate-backend-herdr-panes).
+
+A worker waiting for approval becomes a `blocked` result and its pane stays open for a human to answer. A successful or failed run closes its pane after the report is captured.
 
 ## Steering and follow-up
 
