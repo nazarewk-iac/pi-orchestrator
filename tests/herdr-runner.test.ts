@@ -208,6 +208,27 @@ test("herdr runner: timeout fails with timeout and closes the pane", async (t) =
 	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
 });
 
+test("herdr runner: an empty settled result is a failure, not success", async (t) => {
+	const h = herdrHarness(t, "empty-result");
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.exitCode, 1);
+	assert.equal(result.stopReason, "no_result");
+	assert.match(result.errorMessage ?? "", /empty result/);
+	assert.match(result.stderr, /pane diagnostic output/);
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
+test("herdr runner: a length-truncated settled result is a failure", async (t) => {
+	const h = herdrHarness(t, "length-result");
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.exitCode, 1);
+	assert.equal(result.stopReason, "length");
+	assert.match(result.errorMessage ?? "", /length limit/i);
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
 test("herdr runner: failed agent start is reported and cleans up the pane", async (t) => {
 	const h = herdrHarness(t, "start-fail");
 	const result = await runSingleAgentHerdr(h.options);
@@ -323,4 +344,48 @@ test("child result writer: message_end + turn_end + agent_settled writes the rep
 	assert.equal(payload.usage.output, 7);
 	assert.equal(payload.usage.cost, 0.01);
 	assert.equal(fs.readFileSync(resultFile.replace(/\.json$/, ".md"), "utf8"), "final report");
+});
+
+test("child result writer: a trailing tool-use message does not inherit earlier text", async (t) => {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-child-result-test-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const resultFile = path.join(directory, "result.json");
+	const previous = process.env.PI_ORCHESTRATOR_RESULT_FILE;
+	const previousAgent = process.env.PI_ORCHESTRATOR_AGENT;
+	process.env.PI_ORCHESTRATOR_RESULT_FILE = resultFile;
+	process.env.PI_ORCHESTRATOR_AGENT = "worker";
+	t.after(() => {
+		if (previous === undefined) delete process.env.PI_ORCHESTRATOR_RESULT_FILE;
+		else process.env.PI_ORCHESTRATOR_RESULT_FILE = previous;
+		if (previousAgent === undefined) delete process.env.PI_ORCHESTRATOR_AGENT;
+		else process.env.PI_ORCHESTRATOR_AGENT = previousAgent;
+	});
+	const handlers: Record<string, Array<(event: any, ctx: any) => any>> = {};
+	const pi = {
+		on(name: string, handler: (event: any, ctx: any) => any) {
+			(handlers[name] ??= []).push(handler);
+		},
+	};
+	installChildResultWriter(pi);
+	const ctx = { model: { provider: "test", id: "model" }, sessionManager: {} };
+	await handlers.message_end[0]({
+		message: {
+			role: "assistant",
+			content: [{ type: "text", text: "earlier text" }],
+			stopReason: "toolUse",
+			usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0 } },
+		},
+	}, ctx);
+	await handlers.message_end[0]({
+		message: {
+			role: "assistant",
+			content: [{ type: "thinking", thinking: "still deciding" }],
+			stopReason: "toolUse",
+			usage: { input: 1, output: 1, totalTokens: 2, cost: { total: 0 } },
+		},
+	}, ctx);
+	await handlers.agent_settled[0]({ aborted: false }, ctx);
+	const payload = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+	assert.equal(payload.text, "", "trailing tool-use message must not inherit earlier text");
+	assert.equal(payload.stopReason, "toolUse");
 });

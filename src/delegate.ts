@@ -53,9 +53,13 @@ const CHILD_MINIMAL_RULES = `# Sub-agent rules
 
 - Simple technical English. Short sentences, active voice.
 - Do only the task. If it names one file, touch one file. If it is ambiguous or needs a second file, stop and say so in one line.
+- If the task does not say whether a shared file is in scope, take the narrowest defensible action and report the ambiguity in one line; do not wait for clarification.
 - No version control unless told. Do not run jj or git, do not commit.
 - Report concretely: the file and line range, the commands you ran, and the cheapest check that proves it.
 - No speculation. If you did not see it, say so.`;
+
+const CHILD_SCOPE_RULES = `# Shared files
+If the task does not say whether a shared file (for example .gitignore, a package registry, or packages/default.nix) is in scope, take the narrowest defensible action and report the ambiguity in one line instead of waiting for clarification.`;
 
 /**
  * Decide a child's context policy. An explicit env value wins (1 minimal, 0 full). Otherwise the
@@ -1297,6 +1301,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			agent.systemPrompt +
 			(minimal ? `\n\n${CHILD_MINIMAL_RULES}` : "") +
 			`\n\n${CHILD_STEERING_RULES}` +
+			`\n\n${CHILD_SCOPE_RULES}` +
 			(p2p ? `\n\n${CHILD_COLLABORATION_RULES}` : "") +
 			(blockedTools.length
 				? `\n\n# Tool policy\nThese tools are blocked by orchestrator policy and will fail if called: ${blockedTools.join(", ")}. Accomplish the task with the remaining tools.`
@@ -2126,6 +2131,7 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			agent.systemPrompt +
 			(minimal ? `\n\n${CHILD_MINIMAL_RULES}` : "") +
 			`\n\n${CHILD_STEERING_RULES}` +
+			`\n\n${CHILD_SCOPE_RULES}` +
 			(p2p ? `\n\n${CHILD_COLLABORATION_RULES}` : "") +
 			(blockedTools.length
 				? `\n\n# Tool policy\nThese tools are blocked by orchestrator policy and will fail if called: ${blockedTools.join(", ")}. Accomplish the task with the remaining tools.`
@@ -2368,16 +2374,40 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			}
 		}
 		if (parsed) {
-			const failed =
-				parsed.aborted ||
+			const emptyText = parsed.text.trim() === "";
+			const failedStopReason =
 				parsed.stopReason === "error" ||
 				parsed.stopReason === "aborted" ||
+				parsed.stopReason === "length" ||
+				parsed.stopReason === "toolUse" ||
+				parsed.stopReason === "deferred" ||
 				parsed.stopReason === "turn-budget-exhausted" ||
 				parsed.stopReason === "stall-timeout";
+			const failed = parsed.aborted || failedStopReason || emptyText;
 			currentResult.completedNormally = !failed;
-			currentResult.stopReason = parsed.aborted ? "aborted" : parsed.stopReason ?? "stop";
-			currentResult.errorMessage = parsed.errorMessage;
+			currentResult.stopReason = parsed.aborted
+				? "aborted"
+				: emptyText && !failedStopReason
+					? "no_result"
+					: parsed.stopReason ?? "stop";
+			currentResult.errorMessage =
+				parsed.errorMessage ??
+				(emptyText
+					? `Herdr agent ${herdrName} settled with an empty result (pane ${paneId}).`
+					: parsed.stopReason === "length"
+						? "Output length limit reached before the child produced a complete report."
+						: parsed.stopReason === "toolUse"
+							? "Child settled on an incomplete tool-use turn without a final report."
+							: undefined);
 			currentResult.exitCode = failed ? 1 : 0;
+			if (failed && !currentResult.stderr) {
+				try {
+					const tail = await herdrAgentRead(herdrName, 40);
+					if (tail.trim()) currentResult.stderr = tail.trim();
+				} catch {
+					/* diagnostic only */
+				}
+			}
 			currentResult.sessionId = parsed.sessionId ?? currentResult.sessionId;
 			currentResult.sessionFile = parsed.sessionFile ?? currentResult.sessionFile;
 			currentResult.model = parsed.model ?? currentResult.model;
@@ -2389,8 +2419,8 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			const message: any = {
 				role: "assistant",
 				content: [{ type: "text", text: parsed.text }],
-				stopReason: parsed.stopReason ?? "stop",
-				...(parsed.errorMessage ? { errorMessage: parsed.errorMessage } : {}),
+				stopReason: currentResult.stopReason,
+				...(currentResult.errorMessage ? { errorMessage: currentResult.errorMessage } : {}),
 				usage: {
 					input: parsed.usage.input,
 					output: parsed.usage.output,
@@ -2764,6 +2794,7 @@ export function buildDelegatePromptGuidelines(): string[] {
 		"Reach for `delegate` when work is broad, context-heavy, parallelizable, or benefits from an isolated context.",
 		"Choose the mode that fits the work: `{agent, task}` for a single job, `tasks[]` for independent parallel work, `chain[]` with the `{previous}` placeholder for dependent steps (always blocking).",
 		"Delegate task prompts must be self-contained: the subagent cannot see this conversation — include paths, constraints, and the exact expected output.",
+		"State the file scope in every brief: name shared files that are in scope and foreign files the child must not touch. A child that cannot ask must take the narrowest defensible action and report the ambiguity.",
 		"Report subagent results to the user in your own words — never paste raw subagent output.",
 		"Delegation is one level deep: subagents cannot delegate further.",
 		"When a task is ambiguous, clarify with the user before dispatching.",

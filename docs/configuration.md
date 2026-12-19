@@ -211,7 +211,7 @@ See [dispatch modes and examples](usage.md#dispatch-modes) for tool calls.
 
 `PI_ORCHESTRATOR_DELEGATE_BACKEND` overrides this setting for one process (`auto`, `herdr`, or `rpc`) and is never persisted. Invalid values fall back to the file value.
 
-The pane backend keeps the same agent definition, model, thinking level, tools, blocked tools, child extensions, system prompt, parent-prompt forwarding, persistent sessions, and p2p settings as the RPC backend. The child writes its final report and usage metadata to a result file (via `PI_ORCHESTRATOR_RESULT_FILE`); the parent reads that file, never the terminal screen.
+The pane backend keeps the same agent definition, model, thinking level, tools, blocked tools, child extensions, system prompt, parent-prompt forwarding, persistent sessions, and p2p settings as the RPC backend. The child writes its final report and usage metadata to a result file (via `PI_ORCHESTRATOR_RESULT_FILE`); the parent reads that file, never the terminal screen. The report is the last assistant message: empty text, `length`, `toolUse`, and `deferred` stop reasons are classified as failed (`no_result`, `length`, `toolUse`), not as a successful completion.
 
 Pane lifecycle: a pane closes when the report is captured, on failure, timeout, cancellation, or parent session shutdown. A child that becomes `blocked` is returned as a `blocked` result and its pane stays open so a human can inspect it (`herdr agent read <name>`) and answer it (`herdr agent send-keys <name> <key>`) or close it (`herdr pane close <pane_id>`). If the parent process is killed abruptly, the Herdr server keeps the pane alive (server-owned by design); close it with `herdr pane close <pane_id>`.
 

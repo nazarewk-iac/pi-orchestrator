@@ -42,7 +42,7 @@ function agentInfo(state) {
 		tab_id: "w9:t1",
 	};
 }
-function writeResult(state, text) {
+function writeResult(state, text, extra = {}) {
 	if (!state.resultFile) return;
 	fs.mkdirSync(state.resultFile.replace(/\/[^/]+$/, ""), { recursive: true });
 	const payload = {
@@ -59,6 +59,7 @@ function writeResult(state, text) {
 		turns: 2,
 		toolTurns: 1,
 		finishedAt: Date.now(),
+		...extra,
 	};
 	fs.writeFileSync(state.resultFile, JSON.stringify(payload, null, 2));
 	fs.writeFileSync(state.resultFile.replace(/\.json$/, ".md"), text);
@@ -117,6 +118,12 @@ if (group === "agent" && command === "prompt") {
 	if (scenario === "success" || scenario === "start-busy-once") {
 		state.status = "idle";
 		writeResult(state, "worker done");
+	} else if (scenario === "empty-result") {
+		state.status = "idle";
+		writeResult(state, "");
+	} else if (scenario === "length-result") {
+		state.status = "idle";
+		writeResult(state, "First internal/bundle:", { stopReason: "length" });
 	} else if (scenario === "blocked") {
 		state.status = "blocked";
 	} else if (scenario === "no_result") {

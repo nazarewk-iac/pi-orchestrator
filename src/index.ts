@@ -241,9 +241,12 @@ export function installChildResultWriter(pi: any): void {
 		const texts = parts
 			.filter((part: any) => part?.type === "text" && typeof part.text === "string")
 			.map((part: any) => part.text);
-		if (texts.length > 0) text = texts.join("\n");
-		if (typeof msg.stopReason === "string") lastStopReason = msg.stopReason;
-		if (typeof msg.errorMessage === "string") errorMessage = msg.errorMessage;
+		// The report is the LAST assistant message, even when it has no text: a
+		// trailing tool-use or thinking-only message must not inherit an earlier
+		// message's text as if it were the final answer.
+		text = texts.join("\n");
+		lastStopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
+		errorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
 		if (msg.usage) {
 			usage.input += msg.usage.input || 0;
 			usage.output += msg.usage.output || 0;
