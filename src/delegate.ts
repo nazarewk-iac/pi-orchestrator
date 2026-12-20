@@ -28,6 +28,13 @@
 
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
+import {
+	createRunUsageArtifacts,
+	SUBAGENT_COMPLETE_CHANNEL,
+	SUBAGENT_METADATA_ENTRY,
+	SUBAGENT_STARTED_CHANNEL,
+	type RunUsageArtifacts,
+} from "./usage-artifacts.ts";
 
 /**
  * Minimal-context mode for children (nix-configs fork). When the environment sets
@@ -565,6 +572,13 @@ export interface SubagentDetails {
 	 *  the acceptance render can show agent + full task instead of the raw
 	 *  truncated instruction text. */
 	accepted?: Array<{ runId: number; agent: string; task: string; state?: string }>;
+	/** pi-atelier F6 usage correlation (usage-artifacts.ts): the string Run id
+	 *  Atelier tracks, its artifact directory, its status.json path, and the
+	 *  metadata path Atelier reads. Absent when no artifact could be written. */
+	asyncId?: string;
+	asyncDir?: string;
+	path?: string;
+	artifactPaths?: { metadataPath: string };
 }
 
 /**
@@ -2822,6 +2836,40 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 
 	let sessionContext: any;
 	let sessionEpoch = 0;
+	// Atelier F6 usage artifacts, keyed by numeric Run id (usage-artifacts.ts).
+	const usageArtifactsByRun = new Map<number, RunUsageArtifacts>();
+	let usageWriteErrorLogged = false;
+	const reportUsageWriteError = (error: unknown): void => {
+		if (usageWriteErrorLogged) return;
+		usageWriteErrorLogged = true;
+		try {
+			const message = error instanceof Error ? error.message : String(error);
+			console.warn(`[pi-orchestrator] Atelier usage artifact write failed (continuing): ${message}`);
+		} catch { /* reporting is best-effort too */ }
+	};
+	/** Register pi-atelier's metadata entry and ping its live refresh channels. */
+	const announceUsageArtifacts = (artifacts: RunUsageArtifacts, channel: string): void => {
+		if (channel === SUBAGENT_STARTED_CHANNEL) {
+			try { pi.appendEntry?.(SUBAGENT_METADATA_ENTRY, artifacts.reference()); }
+			catch { /* no session to save into; the files still exist */ }
+		}
+		try { pi.events?.emit?.(channel, artifacts.eventPayload()); }
+		catch { /* Atelier absent or shut down */ }
+	};
+	/** The Atelier reference fields carried by a run's message metadata. */
+	const usageDetails = (runId: number): Pick<SubagentDetails, "asyncId" | "asyncDir" | "path" | "artifactPaths"> => {
+		const artifacts = usageArtifactsByRun.get(runId);
+		if (!artifacts) return {};
+		return {
+			asyncId: artifacts.runId,
+			asyncDir: artifacts.asyncDir,
+			path: artifacts.statusPath,
+			artifactPaths: { metadataPath: artifacts.metadataPath },
+		};
+	};
+	const parentSessionId = (ctx: any): string | undefined => {
+		try { return ctx?.sessionManager?.getSessionId?.() ?? undefined; } catch { return undefined; }
+	};
 	function resultMessage(delivery: RunDelivery) {
 		return {
 			customType: RUN_RESULT_MESSAGE_TYPE,
@@ -2830,6 +2878,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			details: {
 				mode: "single" as const, results: [delivery.result], runId: delivery.runId,
 				deliveryId: delivery.deliveryId, cancelled: delivery.cancelled,
+				...usageDetails(delivery.runId),
 			} satisfies SubagentDetails,
 		};
 	}
@@ -3248,27 +3297,57 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				const agent = applyAgentOverrides(base, agentOverridesFromTask(task));
 				const room = typeof task.room === "string" && task.room.trim() ? task.room.trim() : undefined;
 				if (endpoint && room) peerRouter.join(room, runId, agent.name);
+				const usageArtifacts = createRunUsageArtifacts({
+					numericRunId: runId,
+					agent: agent.name,
+					mode,
+					model: agent.model,
+					sessionFile: deps.getParentSessionFile?.(ctx),
+					sessionId: parentSessionId(ctx),
+					onError: reportUsageWriteError,
+				});
+				if (usageArtifacts) {
+					usageArtifactsByRun.set(runId, usageArtifacts);
+					usageArtifacts.markQueued();
+					announceUsageArtifacts(usageArtifacts, SUBAGENT_STARTED_CHANNEL);
+				}
 				return {
 					runId, agent: task.agent, task: task.task, mode,
 					widgetKey: fleetKey(runId, mode, index), pushResult: !!asyncMode,
-					start: ({ signal: ownedSignal, registerKill, registerSteer, onProgress }) => runAgentCall({
-						defaultCwd: deps.getCwd(), dispatchDefaults, agents,
-						agentName: task.agent, agentConfig: agent, task: task.task,
-						maxTurns: agent.maxTurns ?? deps.getMaxTurns?.() ?? DEFAULT_MAX_TURNS,
-						stallTimeoutMs: deps.getStallTimeoutMs?.() ?? DEFAULT_STALL_TIMEOUT_MS,
-						blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
-						extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
-						cwd: task.cwd, step: hasChain ? index + 1 : undefined,
-						signal: ownedSignal, registerKill, registerSteer, onProgress, onUpdate: partial,
-						makeDetails: (results) => details(mode, results),
-						sessionOpts: { persist: deps.getChildSessions?.() ?? true, parentSessionFile: deps.getParentSessionFile?.(ctx) },
-						resumeSession: resume,
-						runId,
-						p2p: endpoint ? { ...endpoint, runId, room } : undefined,
-						// Remember the child's own pi session the moment it exists, so the
-						// picker can open that exact run in a pane.
-						onSession: (info) => peekByRun.set(runId, { agent: agent.name, ...info }),
-					}),
+					// The side-effect handlers ride the original promise instead of an async wrapper:
+					// admission and chain settlement depend on the exact microtask order of the
+					// promise this returns, and an `await` here delays the owner's continuation.
+					start: ({ signal: ownedSignal, registerKill, registerSteer, onProgress }) => {
+						usageArtifacts?.markRunning();
+						const pending = runAgentCall({
+							defaultCwd: deps.getCwd(), dispatchDefaults, agents,
+							agentName: task.agent, agentConfig: agent, task: task.task,
+							maxTurns: agent.maxTurns ?? deps.getMaxTurns?.() ?? DEFAULT_MAX_TURNS,
+							stallTimeoutMs: deps.getStallTimeoutMs?.() ?? DEFAULT_STALL_TIMEOUT_MS,
+							blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
+							extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
+							cwd: task.cwd, step: hasChain ? index + 1 : undefined,
+							signal: ownedSignal, registerKill, registerSteer, onProgress, onUpdate: partial,
+							makeDetails: (results) => details(mode, results),
+							sessionOpts: { persist: deps.getChildSessions?.() ?? true, parentSessionFile: deps.getParentSessionFile?.(ctx) },
+							resumeSession: resume,
+							runId,
+							p2p: endpoint ? { ...endpoint, runId, room } : undefined,
+							// Remember the child's own pi session the moment it exists, so the
+							// picker can open that exact run in a pane.
+							onSession: (info) => peekByRun.set(runId, { agent: agent.name, ...info }),
+						});
+						if (usageArtifacts) {
+							pending.then(
+								(settled) => {
+									usageArtifacts.settle(settled, { cancelled: ownedSignal.aborted });
+									announceUsageArtifacts(usageArtifacts, SUBAGENT_COMPLETE_CHANNEL);
+								},
+								(error) => { usageArtifacts.fail(error); },
+							);
+						}
+						return pending;
+					},
 				};
 			};
 			const acceptedResult = (runs: RunHandle[]) => ({

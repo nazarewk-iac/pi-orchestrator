@@ -1042,6 +1042,8 @@ type DispatchHarness = {
 	calls: RecordedCall[];
 	sendCalls: Array<{ msg: any; opts: any }>;
 	renderers: Array<{ type: string; fn: any }>;
+	entries: Array<{ type: string; customType: string; data: any }>;
+	busEvents: Array<{ channel: string; data: any }>;
 	idleCalls(): number;
 	execute(params: any, signal?: AbortSignal): Promise<any>;
 	emit(event: string, payload?: any): Promise<any>;
@@ -1080,6 +1082,8 @@ function dispatchHarness(agents: any[] | null = null, depsOverride: Record<strin
 	const handlers: Record<string, Array<(event: any, ctx: any) => any>> = {};
 	const transcript: any[] = [];
 	const widgets: string[][] = [];
+	const entries: Array<{ type: string; customType: string; data: any }> = [];
+	const busEvents: Array<{ channel: string; data: any }> = [];
 	const bus: Record<string, (request: any) => void> = {};
 	const ctx = { isIdle: () => true, sessionManager: { getBranch: () => transcript, getSessionFile: () => "parent.jsonl" }, ui: { setWidget: (_id: string, lines: string[]) => widgets.push(lines) } };
 	let idle = 0;
@@ -1097,7 +1101,11 @@ function dispatchHarness(agents: any[] | null = null, depsOverride: Record<strin
 	};
 	registerDelegateTool(
 		{
-			events: { on: (name: string, handler: any) => { bus[name] = handler; } },
+			events: {
+				on: (name: string, handler: any) => { bus[name] = handler; },
+				emit: (channel: string, data: any) => { busEvents.push({ channel, data }); },
+			},
+			appendEntry: (customType: string, data: any) => { entries.push({ type: "custom", customType, data }); },
 			registerTool: (t: any) => (captured = t),
 			sendMessage: (msg: any, opts: any) => {
 				sendCalls.push({ msg, opts });
@@ -1127,6 +1135,8 @@ function dispatchHarness(agents: any[] | null = null, depsOverride: Record<strin
 		idleCalls: () => idle,
 		transcript,
 		widgets,
+		entries,
+		busEvents,
 		async execute(params: any, signal?: AbortSignal) {
 			return await captured.execute("call-1", params, signal, undefined, { ...ctx, isIdle: () => ctx.isIdle() });
 		},
@@ -1312,6 +1322,75 @@ test("async delivery: sendMessage carries a custom run-result message with displ
 	assert.ok(msg.content[0].text.includes("recon done"), "output reaches the model");
 	assert.equal(opts.triggerTurn, true);
 	assert.equal(opts.deliverAs, "followUp");
+});
+
+test("Atelier F6 usage: run artifacts, metadata entry, and result-message reference", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orch-usage-dispatch-"));
+	try {
+		const sessionFile = path.join(dir, "session.jsonl");
+		fs.writeFileSync(sessionFile, "");
+		const h = dispatchHarness(null, { getParentSessionFile: () => sessionFile });
+		const started = Date.now();
+		await h.execute({ agent: "scout", task: "recon auth" });
+		assert.equal(h.entries.length, 1, "run is registered before the Worker starts");
+		h.resolveRun({
+			messages: [
+				{
+					role: "assistant",
+					timestamp: started + 10,
+					content: [{ type: "text", text: "recon done" }],
+					usage: { output: 5, cost: { total: 0.02 } },
+				},
+			] as any,
+			usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0.02, contextTokens: 0, turns: 1, toolTurns: 0 },
+		});
+		await flushD();
+		const details = h.sendCalls[0].msg.details;
+		assert.match(details.asyncId, /^orchestrator-\d+-[0-9a-f]{8}$/);
+		assert.equal(details.asyncDir, path.join(dir, "subagent-artifacts", details.asyncId));
+		assert.equal(details.path, path.join(details.asyncDir, "status.json"));
+		assert.equal(
+			details.artifactPaths.metadataPath,
+			path.join(dir, "subagent-artifacts", `${details.asyncId}_scout_meta.json`),
+		);
+		assert.equal(typeof details.runId, "number", "the numeric Run id stays unchanged");
+
+		const status = JSON.parse(fs.readFileSync(details.path, "utf8"));
+		assert.equal(status.runId, details.asyncId);
+		assert.equal(status.sessionId, sessionFile);
+		assert.equal(status.state, "completed");
+		assert.deepEqual(status.steps, [{ agent: "scout", status: "completed", startedAt: status.startedAt }]);
+		const meta = JSON.parse(fs.readFileSync(details.artifactPaths.metadataPath, "utf8"));
+		assert.equal(meta.runId, details.asyncId);
+		assert.equal(meta.agent, "scout");
+		assert.equal(meta.usage.cost, 0.02);
+		const events = fs
+			.readFileSync(path.join(details.asyncDir, "events.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		assert.equal(events.length, 1);
+		assert.equal(events[0].subagentRunId, details.asyncId);
+		assert.equal(events[0].subagentAgent, "scout");
+		assert.equal(events[0].message.usage.cost.total, 0.02);
+
+		const entry = h.entries.find((candidate) => candidate.customType === "pi-atelier:subagent-metadata");
+		assert.deepEqual(entry?.data, {
+			runIds: [details.asyncId],
+			paths: [details.artifactPaths.metadataPath],
+			asyncDirs: [details.asyncDir],
+		});
+		assert.ok(
+			h.busEvents.some((event) => event.channel === "subagent:async-started" && event.data.runId === details.asyncId),
+			"pi-atelier refreshes when the run is accepted",
+		);
+		assert.ok(
+			h.busEvents.some((event) => event.channel === "subagent:async-complete" && event.data.runId === details.asyncId),
+			"pi-atelier refreshes when the run settles",
+		);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("a message renderer is registered for the run-result message type", async () => {
