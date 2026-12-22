@@ -184,6 +184,22 @@ if (group === "agent" && command === "wait") {
 			const maxTurns = Number(process.env.HERDR_STUB_MAX_TURNS || 20);
 			writeProgress(state, { turns: n >= 2 ? maxTurns + 5 : maxTurns, lastEventAt: Date.now() });
 			failTimeout();
+		} else if (scenario === "progress-budget-pause") {
+			// Reaches the budget guard (maxTurns + grace) on the second wait, then
+			// settles once the parent has paused and resumed the run.
+			const maxTurns = Number(process.env.HERDR_STUB_MAX_TURNS || 20);
+			if (n >= 4) {
+				writeProgress(state, { turns: maxTurns + 5, lastEventAt: Date.now() });
+				writeResult(state, "worker done after pause");
+				state.status = "idle";
+				writeState(state);
+				emit({ type: "agent_info", agent: agentInfo(state) });
+				process.exit(0);
+			}
+			// n=3 keeps the stale turn count so the guard is re-evaluated after
+			// the resume: a resume must not re-pause on that same count.
+			writeProgress(state, { turns: n >= 2 ? maxTurns + 5 : maxTurns, lastEventAt: Date.now() });
+			failTimeout();
 		} else if (scenario === "progress-tool-open") {
 			if (n >= 2) {
 				writeProgress(state, { turns: 2, currentTool: null, currentToolStartedAt: null, lastEventAt: Date.now() });

@@ -28,6 +28,7 @@ import {
 	updateKeepToolOverrides,
 	toolMatchesAnyMatcher,
 	getConfigPath,
+	DEFAULT_PAUSE_ON_GUARDS,
 	loadConfig,
 	readConfig,
 	saveConfig,
@@ -495,7 +496,7 @@ export function buildDelegateDeps(getConfig: () => OrchestratorConfig, onIdle: (
 		getStallTimeoutMs: () => getConfig().stallTimeoutMs,
 		getMaxDurationMs: () => getConfig().maxDurationMs,
 		getToolTimeoutMs: () => getConfig().toolTimeoutMs,
-		getPauseOnGuards: () => getConfig().pauseOnGuards,
+		getPauseOnGuards: () => getConfig().pauseOnGuards ?? [...DEFAULT_PAUSE_ON_GUARDS],
 		getPauseExpiryMs: () => getConfig().pauseExpiryMs,
 		// Global child-side block list (ADR-0007); unioned with per-agent
 		// blockTools inside delegate.ts resolveBlockedTools.

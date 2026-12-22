@@ -106,7 +106,7 @@ import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth }
 import { Type } from "typebox";
 import type { AgentConfig } from "./agents.ts";
 import { loadConfig, toolMatchesAnyMatcher } from "./config.ts";
-import { THINKING_LEVELS } from "./config-schema.ts";
+import { DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS } from "./config-schema.ts";
 import { createRunWatcher, type PauseGuard, type PauseInfo, type PauseOutcome, type PauseReason, type RunDelivery, type RunHandle, type RunWatcher, type RunWatcherStartInput, type RunningTask } from "./run-lifecycle.ts";
 import { createSessionStats, type SessionStats } from "./session-stats.ts";
 import { createPeerRouter, parentSteerText } from "./p2p.ts";
@@ -1411,17 +1411,25 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 
 		let wasAborted = false;
 		let settled = false;
-		let budgetWarned = false;
+		let budgetWarnedAt = -1;
 		let repeatWarned = false;
 		let pausing = false;
 		let effectiveMaxTurns = maxTurns;
+		// Turn accounting for pause-on-guard: `turnBaseline` holds the turns that
+		// arrived while the child was paused (already-buffered stdout lines), and
+		// `lastPauseTurns` the effective turn count of the guard that fired. A
+		// guard may only fire again after progress past that marker.
+		let turnBaseline = 0;
+		let lastPauseTurns = -1;
+		let pausedStopped = false;
+		const effectiveTurns = () => Math.max(0, currentResult.usage.turns - turnBaseline);
 
 		// Stall watchdog (ADR-0006): a child stalled mid-turn emits no events,
 		// so the turn budget never fires. Any stdout line resets lastEventAt;
 		// silence past stallTimeoutMs is hard-killed like budget exhaustion.
 		let watchdogActive = true;
 		let lastEventAt = Date.now();
-		const startedAt = Date.now();
+		let startedAt = Date.now();
 		let currentTool: string | null = null;
 		let currentToolStartedAt = 0;
 		// Parallel tool calls start all siblings up front and end them in
@@ -1485,6 +1493,11 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				if (closed || killing) return;
 				killing = true;
 				stopStallWatchdog();
+				// A SIGSTOPped child ignores SIGTERM until it is continued.
+				if (pausedStopped) {
+					try { proc.kill("SIGCONT"); } catch { /* already gone */ }
+					pausedStopped = false;
+				}
 				try { proc.kill("SIGTERM"); } catch { /* already gone */ }
 				escalationTimer = setTimeout(() => {
 					try { proc.kill("SIGKILL"); } catch { /* already gone */ }
@@ -1504,23 +1517,54 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			const pauseAtGuard = (guard: PauseGuard) => {
 				if (pausing || !pause || settled || wasAborted || killing) return;
 				pausing = true;
+				const pausedAt = Date.now();
+				const pausedTurns = currentResult.usage.turns;
+				lastPauseTurns = effectiveTurns();
+				// A paused child must actually stop: SIGSTOP freezes it so it burns
+				// no turns, tokens or wall-clock while the parent decides. Lines
+				// already buffered in the pipe still arrive; the turn accounting
+				// forgives them on resume.
+				if (!closed && !killing && proc.exitCode === null && proc.signalCode === null) {
+					try {
+						proc.kill("SIGSTOP");
+						pausedStopped = true;
+					} catch { /* already gone */ }
+				}
 				const reason: PauseReason = {
 					guard,
 					turns: currentResult.usage.turns,
-					elapsedMs: Date.now() - startedAt,
+					elapsedMs: pausedAt - startedAt,
+					frozen: true,
 				};
-				void pause(reason).then((outcome) => {
-					if (settled || wasAborted || killing) return;
-					if (outcome.expired) return;
-					if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
-						effectiveMaxTurns += Math.floor(outcome.extraTurns);
+				void (async () => {
+					let outcome: PauseOutcome = { expired: true };
+					try {
+						outcome = await pause(reason);
+						if (settled || wasAborted || killing || outcome.expired) return;
+						if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
+							effectiveMaxTurns += Math.floor(outcome.extraTurns);
+						}
+						if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
+							effectiveMaxDurationMs += outcome.extraMs;
+						}
+						// Turns that arrived while paused are not charged against the
+						// resumed budget, and paused wall-clock is not charged against
+						// the lifespan deadline.
+						turnBaseline += Math.max(0, currentResult.usage.turns - pausedTurns);
+						startedAt += Date.now() - pausedAt;
+						lastEventAt = Date.now();
+						if (guard === "repetition-loop") repeatWarned = false;
+						else budgetWarnedAt = -1;
+					} catch {
+						/* a broken pause hook must not leave the child frozen */
+					} finally {
+						if (pausedStopped && !closed) {
+							try { proc.kill("SIGCONT"); } catch { /* already gone */ }
+						}
+						pausedStopped = false;
+						pausing = false;
 					}
-					if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
-						effectiveMaxDurationMs += outcome.extraMs;
-					}
-					if (guard === "repetition-loop") repeatWarned = false;
-					else budgetWarned = false;
-				}).finally(() => { pausing = false; });
+				})();
 			};
 			const killRepetition = (repeatCount: number, turns: number) => {
 				stopStallWatchdog();
@@ -1544,7 +1588,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				}
 				if (repeatCount >= REPEAT_KILL_COUNT) {
 					if (shouldPause("repetition-loop")) {
-						pauseAtGuard("repetition-loop");
+						// Only progress past the last pause may fire the guard again.
+						if (effectiveTurns() > lastPauseTurns) pauseAtGuard("repetition-loop");
 						return;
 					}
 					killRepetition(repeatCount, turns);
@@ -1719,16 +1764,17 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					applyRepeatGuard(repeatCount, currentResult.usage.turns);
 
 					// Two-stage turn budget (ADR-0006): soft grace at the
-					// budget (once), pause or hard kill after the grace margin.
-					if (!pausing && currentResult.usage.turns === effectiveMaxTurns && !budgetWarned && !killing) {
-						budgetWarned = true;
+					// budget (once per threshold), pause or hard kill after the
+					// grace margin. A guard needs progress past the last pause.
+					if (!pausing && !killing && effectiveTurns() >= effectiveMaxTurns && budgetWarnedAt !== effectiveMaxTurns) {
+						budgetWarnedAt = effectiveMaxTurns;
 						// Tolerate rejection (e.g. agent not streaming anymore).
 						sendRpc(proc, {
 							type: "steer",
 							message: "You are near your turn budget. Wrap up now and deliver your final answer.",
 						});
 					}
-					if (!pausing && currentResult.usage.turns >= effectiveMaxTurns + TURN_BUDGET_GRACE) {
+					if (!pausing && effectiveTurns() >= effectiveMaxTurns + TURN_BUDGET_GRACE && effectiveTurns() > lastPauseTurns) {
 						if (shouldPause("turn-budget-exhausted")) {
 							pauseAtGuard("turn-budget-exhausted");
 						} else {
@@ -2424,7 +2470,7 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			return abortResult();
 		}
 
-		const startedAt = Date.now();
+		let startedAt = Date.now();
 		let lastActivity = startedAt;
 		const startTimeout = Math.min(60_000, Math.max(10_000, stallTimeoutMs));
 		let startedAgent: any;
@@ -2520,12 +2566,25 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		let budgetWarned = false;
 		let repeatWarned = false;
 		let effectiveMaxTurns = maxTurns;
+		// Herdr has no pause verb, so the child KEEPS RUNNING while paused. Freeze
+		// the turn accounting so the turns it burns meanwhile are not charged
+		// against the parent's budget, and a guard needs progress past the last
+		// pause (`lastPauseTurns`, in the effective turn space).
+		let turnBaseline = 0;
+		let lastPauseTurns = -1;
 		let lastProgress: ReturnType<typeof readProgressFile> = null;
 		const pauseGuards = new Set<string>(pauseOnGuards ?? []);
 		const shouldPause = (guard: PauseGuard) => pauseGuards.has(guard) && typeof pause === "function";
-		const pauseAtGuard = async (guard: PauseGuard, turns: number): Promise<"resumed" | "expired"> => {
+		const pauseAtGuard = async (guard: PauseGuard, turns: number, effectiveTurns: number): Promise<"resumed" | "expired"> => {
 			if (!pause) return "expired";
-			const outcome = await pause({ guard, turns, elapsedMs: Date.now() - startedAt });
+			const pausedAt = Date.now();
+			lastPauseTurns = effectiveTurns;
+			let outcome: PauseOutcome = { expired: true };
+			try {
+				outcome = await pause({ guard, turns, elapsedMs: pausedAt - startedAt, frozen: false });
+			} catch {
+				/* a broken pause hook must not strand the child */
+			}
 			if (outcome.expired) return "expired";
 			if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
 				effectiveMaxTurns += Math.floor(outcome.extraTurns);
@@ -2533,6 +2592,12 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
 				effectiveMaxDurationMs += outcome.extraMs;
 			}
+			// The child kept running while paused: forgive the turns it burned so
+			// extraTurns means what the parent thinks, and move the lifespan
+			// deadline by the paused duration.
+			const rawNow = readProgressFile(progressFile)?.turns;
+			if (typeof rawNow === "number") turnBaseline += Math.max(0, rawNow - turns);
+			startedAt += Date.now() - pausedAt;
 			if (guard === "repetition-loop") repeatWarned = false;
 			else budgetWarned = false;
 			lastActivity = Date.now();
@@ -2573,6 +2638,8 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			// only when herdrAgentWait times out.
 			const progress = readProgressFile(progressFile);
 			lastProgress = progress;
+			const rawTurns = progress && typeof progress.turns === "number" ? progress.turns : undefined;
+			const effectiveTurns = rawTurns === undefined ? 0 : Math.max(0, rawTurns - turnBaseline);
 			let info: any;
 			try {
 				info = await herdrAgentGet(herdrName);
@@ -2610,15 +2677,16 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			}
 			const now = Date.now();
 			// (a) Two-stage turn budget: soft grace steer once at the
-			// budget, pause or hard kill after the grace margin.
-			if (progress && typeof progress.turns === "number") {
-				if (progress.turns >= effectiveMaxTurns && !budgetWarned) {
+			// budget, pause or hard kill after the grace margin. A guard
+			// needs progress past the last pause.
+			if (progress && rawTurns !== undefined) {
+				if (effectiveTurns >= effectiveMaxTurns && !budgetWarned) {
 					budgetWarned = true;
 					steer("You are near your turn budget. Wrap up now and deliver your final answer.");
 				}
-				if (progress.turns >= effectiveMaxTurns + TURN_BUDGET_GRACE) {
+				if (effectiveTurns >= effectiveMaxTurns + TURN_BUDGET_GRACE && effectiveTurns > lastPauseTurns) {
 					if (shouldPause("turn-budget-exhausted")) {
-						const outcome = await pauseAtGuard("turn-budget-exhausted", progress.turns);
+						const outcome = await pauseAtGuard("turn-budget-exhausted", rawTurns, effectiveTurns);
 						if (outcome === "expired") {
 							if (signal?.aborted) { await closePane(); return abortResult(); }
 							finalStatus = "paused-expired";
@@ -2654,9 +2722,9 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 					repeatWarned = true;
 					steer("You already ran this exact call 3 times. Change approach or deliver your final answer now.");
 				}
-				if (progress.repeatCount >= REPEAT_KILL_COUNT) {
+				if (progress.repeatCount >= REPEAT_KILL_COUNT && effectiveTurns > lastPauseTurns) {
 					if (shouldPause("repetition-loop")) {
-						const outcome = await pauseAtGuard("repetition-loop", progress.turns ?? 0);
+						const outcome = await pauseAtGuard("repetition-loop", rawTurns ?? 0, effectiveTurns);
 						if (outcome === "expired") {
 							if (signal?.aborted) { await closePane(); return abortResult(); }
 							finalStatus = "paused-expired";
@@ -2707,7 +2775,7 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			currentResult.completedNormally = false;
 			currentResult.errorMessage =
 				`Turn budget exhausted: hard-killed at turn ${progressAtExit?.turns ?? 0} ` +
-				`(soft grace steered at turn ${maxTurns}, hard limit ${maxTurns + TURN_BUDGET_GRACE}). ` +
+				`(soft grace steered at turn ${effectiveMaxTurns}, hard limit ${effectiveMaxTurns + TURN_BUDGET_GRACE}). ` +
 				`Captured output up to this point is preserved.`;
 			await closePane();
 			return currentResult;
@@ -3109,9 +3177,12 @@ function formatElapsed(ms: number): string {
 
 /** Parent-facing pause notice: names the guard and the decision the parent owes. */
 function pausedNoticeText(info: PauseInfo): string {
+	const childState = info.frozen
+		? `The child is frozen (SIGSTOP) and its concurrency slot is released. Decide:`
+		: `The child is held — it keeps running until you decide (the Herdr backend has no pause verb), and its concurrency slot is released. Decide:`;
 	return (
 		`⏸ Run ${info.runId} — paused at the ${info.guard} guard after ${info.turns} turns (${formatElapsed(info.elapsedMs)}).\n\n` +
-		`The child is paused and its concurrency slot is released. Decide:\n` +
+		`${childState}\n` +
 		`- resume it with more budget: {action: "resume", runId: ${info.runId}, extraTurns: <n>, extraMs: <n>},\n` +
 		`- steer it with a correction, then resume: {action: "steer", runId: ${info.runId}, message: "..."},\n` +
 		`- or stop it: {action: "cancel", runId: ${info.runId}}.\n` +
@@ -3766,7 +3837,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					announceUsageArtifacts(usageArtifacts, SUBAGENT_STARTED_CHANNEL);
 				}
 				return {
-					runId, agent: task.agent, task: task.task, mode,
+					runId, agent: task.agent, agentSource: agent.source, task: task.task, mode,
 					widgetKey: fleetKey(runId, mode, index), pushResult: !!asyncMode,
 					// The side-effect handlers ride the original promise instead of an async wrapper:
 					// admission and chain settlement depend on the exact microtask order of the
@@ -3783,7 +3854,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 							blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
 							extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
 							cwd: task.cwd, step: hasChain ? index + 1 : undefined,
-							signal: ownedSignal, registerKill, registerSteer, pause, pauseOnGuards: deps.getPauseOnGuards?.() ?? [], onProgress, onUpdate: partial,
+							signal: ownedSignal, registerKill, registerSteer, pause, pauseOnGuards: deps.getPauseOnGuards?.() ?? [...DEFAULT_PAUSE_ON_GUARDS], onProgress, onUpdate: partial,
 							makeDetails: (results) => details(mode, results),
 							sessionOpts: { persist: deps.getChildSessions?.() ?? true, parentSessionFile: deps.getParentSessionFile?.(ctx) },
 							resumeSession: resume,
@@ -3813,6 +3884,12 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				details: { mode: "accepted", results: [], accepted: runs.map((r) => ({ runId: r.runId, agent: r.agent, task: r.task, state: r.state })) } satisfies SubagentDetails,
 			});
 			const chainResults: SingleResult[] = [];
+			// A paused run is not a failure: surface the guard, the run id and the
+			// resume/cancel hint instead of an empty body or `failed (paused)`.
+			const pausedDispatch = (paused: PauseInfo, results: SingleResult[], extraText?: string) => ({
+				content: [{ type: "text" as const, text: extraText ? `${extraText}\n\n${pausedNoticeText(paused)}` : pausedNoticeText(paused) }],
+				details: { ...details(mode, results), paused },
+			});
 			toolSignal?.addEventListener("abort", abort, { once: true });
 			try {
 				if (hasChain) {
@@ -3824,6 +3901,9 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 						const partial: OnUpdateCallback | undefined = onUpdate ? (update) => onUpdate({ content: update.content, details: details("chain", [...results, ...(update.details?.results ?? [])]) }) : undefined;
 						const result = await watcher.start(makeInput(task, i, partial)).result;
 						results.push(result);
+						if (result.stopReason === "paused" && result.paused) {
+							return pausedDispatch(result.paused, results, `Chain paused at step ${i + 1} (${task.agent}).`);
+						}
 						if (isFailedResult(result)) return error(`Chain stopped at step ${i + 1} (${task.agent}): ${getResultOutput(result)}`, "chain", results);
 						previous = getFinalOutput(result.messages);
 					}
@@ -3845,6 +3925,14 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 						try { emit(); } catch { /* UI cannot change an outcome */ }
 						return result;
 					}));
+					const pausedResults = results.filter((r) => r.stopReason === "paused" && r.paused);
+					if (pausedResults.length) {
+						return pausedDispatch(
+							pausedResults[0].paused!,
+							results,
+							`Parallel: ${pausedResults.length}/${results.length} run(s) paused.`,
+						);
+					}
 					const summaries = results.map((r) => withTouchedFiles(`### [${r.agent}] ${isFailedResult(r) ? `failed${r.stopReason && r.stopReason !== "end" ? ` (${r.stopReason})` : ""}` : "completed"}\n\n${truncateParallelOutput(getResultOutput(r))}`, r.messages));
 					return { content: [{ type: "text", text: `Parallel: ${results.filter((r) => !isFailedResult(r)).length}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}` }], details: details("parallel", results) };
 				}
@@ -3852,10 +3940,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				if (asyncMode) return acceptedResult([handle]);
 				const result = await handle.result;
 				if (result.stopReason === "paused" && result.paused) {
-					return {
-						content: [{ type: "text", text: pausedNoticeText(result.paused) }],
-						details: { ...details("single", [result]), paused: result.paused },
-					};
+					return pausedDispatch(result.paused, [result]);
 				}
 				if (isFailedResult(result)) return error(withTouchedFiles(`Agent ${result.stopReason || "failed"}: ${getResultOutput(result)}`, result.messages), "single", [result]);
 				return { content: [{ type: "text", text: withTouchedFiles(withSessionNote(result, getFinalOutput(result.messages) || "(no output)"), result.messages) }], details: details("single", [result]) };

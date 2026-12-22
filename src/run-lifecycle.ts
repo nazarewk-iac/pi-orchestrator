@@ -11,6 +11,9 @@ export interface PauseReason {
 	guard: PauseGuard;
 	turns: number;
 	elapsedMs: number;
+	/** True when the runner actually stopped the child (RPC: SIGSTOP). False
+	 *  when the backend has no pause verb and the child keeps running (Herdr). */
+	frozen?: boolean;
 }
 /** Pause identity carried by the pause notice and the paused result details. */
 export interface PauseInfo {
@@ -18,6 +21,8 @@ export interface PauseInfo {
 	turns: number;
 	elapsedMs: number;
 	runId: number;
+	/** True when the child is frozen (RPC), false when it keeps running (Herdr). */
+	frozen: boolean;
 }
 /** Resolution of a pause: the parent's extension on resume, or expired when
  *  the expiry timer, cancel or abort ended the pause. */
@@ -85,6 +90,8 @@ export interface RunWatcherDeps {
 export interface RunWatcherStartInput {
 	runId: number;
 	agent: string;
+	/** Real agent source of the dispatched agent, carried into a paused result. */
+	agentSource?: SingleResult["agentSource"];
 	task: string;
 	mode: RunMode;
 	widgetKey: string;
@@ -241,9 +248,11 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		paused.resolve(outcome);
 	}
 	function pausedResult(record: Record, reason: PauseReason): SingleResult {
+		// A paused run is alive and resumable, not a failed process: carry the real
+		// agent source and a neutral exit code (0 — no child process has exited).
 		return {
-			agent: record.input.agent, agentSource: "unknown", task: record.input.task,
-			exitCode: 1, completedNormally: false, messages: [], stderr: "",
+			agent: record.input.agent, agentSource: record.input.agentSource ?? "unknown", task: record.input.task,
+			exitCode: 0, completedNormally: false, messages: [], stderr: "",
 			stopReason: "paused",
 			errorMessage: `Paused at the ${reason.guard} guard after ${reason.turns} turns.`,
 			usage: {
@@ -251,7 +260,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 				cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: record.progress.contextTokens,
 				turns: record.progress.turns, toolTurns: record.progress.toolTurns,
 			},
-			paused: { guard: reason.guard, turns: reason.turns, elapsedMs: reason.elapsedMs, runId: record.input.runId },
+			paused: { guard: reason.guard, turns: reason.turns, elapsedMs: reason.elapsedMs, runId: record.input.runId, frozen: reason.frozen ?? false },
 		};
 	}
 	/** Hold the run, release its concurrency slot, and arm the expiry kill. */
@@ -404,7 +413,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 						registerKill: (handle) => {
 							if (record.kill) return;
 							record.kill = handle;
-							if (record.cancelled || record.aborted) kill(record);
+							if (record.killIssued || record.cancelled || record.aborted || record.pauseExpired) kill(record);
 						},
 						registerSteer: (handle) => {
 							if (record.settled) return;
@@ -572,6 +581,9 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 				? Math.floor(extension.extraTurns) : 0;
 			const extraMs = typeof extension.extraMs === "number" && Number.isFinite(extension.extraMs) && extension.extraMs > 0
 				? extension.extraMs : 0;
+			if (extraTurns <= 0 && extraMs <= 0) {
+				throw new Error("resume requires extraTurns or extraMs: a resume with no extension would re-pause at the same guard.");
+			}
 			record.extraTurns += extraTurns;
 			record.extraMs += extraMs;
 			const paused = record.paused;

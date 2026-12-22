@@ -130,6 +130,26 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 			turn();
 			return;
 		}
+		if (scenario === "budget-pause-burst") {
+			// One synchronous write of a turn burst: the parent pauses at the budget
+			// guard mid-burst and keeps reading turn_end lines while paused.
+			const burst = Array.from({ length: 10 }, () => JSON.stringify({
+				type: "turn_end",
+				message: { role: "assistant", content: [{ type: "toolCall", name: "read", id: "t", arguments: {} }] },
+			})).join("\n");
+			process.stdout.write(`${burst}\n`);
+			const releaseFile = path.join(directory, "release");
+			const timer = setInterval(() => {
+				if (!fs.existsSync(releaseFile)) return;
+				clearInterval(timer);
+				// One more turn after the resume, then settle: it proves the turns
+				// emitted while paused were not charged against the resumed budget.
+				turn();
+				writeProgress({ turns: 11, repeatCount: 0, lastEventAt: Date.now() });
+				emit({ type: "agent_settled" });
+			}, 10);
+			return;
+		}
 		if (scenario === "repeat-pause" || scenario === "budget-pause") {
 			const releaseFile = path.join(directory, "release");
 			const settleOnRelease = () => {

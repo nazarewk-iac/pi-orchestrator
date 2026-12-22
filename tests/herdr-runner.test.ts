@@ -309,6 +309,110 @@ test("herdr kills at maxTurns + grace with turn-budget-exhausted", async (t) => 
 	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
 });
 
+test("herdr pauses at turn-budget-exhausted instead of killing", async (t) => {
+	const pauseCalls: any[] = [];
+	const h = herdrHarness(
+		t,
+		"progress-budget-pause",
+		{
+			maxTurns: 20,
+			stallTimeoutMs: 200,
+			pauseOnGuards: ["turn-budget-exhausted"],
+			pause: async (reason: any) => {
+				pauseCalls.push(reason);
+				return { extraTurns: 5 };
+			},
+		},
+		{ HERDR_STUB_MAX_TURNS: "20" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	assert.equal(pauseCalls.length, 1, "the guard paused once instead of killing");
+	assert.equal(pauseCalls[0].guard, "turn-budget-exhausted");
+	assert.equal(pauseCalls[0].turns, 25, "the pause reports the turn count at maxTurns + grace");
+	assert.equal(pauseCalls[0].frozen, false, "Herdr has no pause verb: the child keeps running");
+});
+
+test("herdr resume with extraMs only does not re-pause", async (t) => {
+	const pauseCalls: any[] = [];
+	const h = herdrHarness(
+		t,
+		"progress-budget-pause",
+		{
+			maxTurns: 20,
+			stallTimeoutMs: 200,
+			pauseOnGuards: ["turn-budget-exhausted"],
+			pause: async (reason: any) => {
+				pauseCalls.push(reason);
+				return { extraMs: 1000 };
+			},
+		},
+		{ HERDR_STUB_MAX_TURNS: "20" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(pauseCalls.length, 1, "a resume granting only extraMs must not re-pause on the stale count");
+});
+
+test("herdr paused longer than stallTimeoutMs resumes without a stall or lifespan kill", async (t) => {
+	const pauseCalls: any[] = [];
+	const h = herdrHarness(
+		t,
+		"progress-budget-pause",
+		{
+			maxTurns: 20,
+			stallTimeoutMs: 150,
+			maxDurationMs: 600,
+			pauseOnGuards: ["turn-budget-exhausted"],
+			pause: async (reason: any) => {
+				pauseCalls.push(reason);
+				// Hold the pause far longer than the stall timeout and the lifespan cap.
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				return { extraMs: 1000 };
+			},
+		},
+		{ HERDR_STUB_MAX_TURNS: "20" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	assert.equal(pauseCalls.length, 1);
+});
+
+test("herdr abort while paused closes the pane and returns aborted", async (t) => {
+	const controller = new AbortController();
+	const pauseCalls: any[] = [];
+	const h = herdrHarness(
+		t,
+		"progress-budget-pause",
+		{
+			maxTurns: 20,
+			stallTimeoutMs: 200,
+			pauseOnGuards: ["turn-budget-exhausted"],
+			signal: controller.signal,
+			pause: (reason: any) => {
+				pauseCalls.push(reason);
+				return new Promise((resolve) => {
+					controller.signal.addEventListener("abort", () => resolve({ expired: true }), { once: true });
+				});
+			},
+		},
+		{ HERDR_STUB_MAX_TURNS: "20" },
+	);
+	const run = runSingleAgentHerdr(h.options);
+	const deadline = Date.now() + 4000;
+	while (!pauseCalls.length) {
+		if (Date.now() > deadline) throw new Error("the run was never paused");
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	controller.abort();
+	const result = await run;
+	assert.equal(result.stopReason, "aborted");
+	assert.equal(result.completedNormally, false);
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
 test("herdr kills on maxDurationMs with lifespan-exceeded", async (t) => {
 	const h = herdrHarness(t, "progress-long-running", { maxDurationMs: 200, stallTimeoutMs: 300 });
 	const result = await runSingleAgentHerdr(h.options);

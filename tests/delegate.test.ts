@@ -1578,7 +1578,7 @@ test("async pause: pause notice is delivered with details.paused and the resume 
 	const runId = accepted.details.accepted[0].runId;
 	assert.equal(h.sendCalls.length, 1, "pause notice is delivered while the run is paused");
 	const notice = h.sendCalls[0].msg;
-	assert.deepEqual(notice.details.paused, { guard: "repetition-loop", turns: 6, elapsedMs: 1500, runId });
+	assert.deepEqual(notice.details.paused, { guard: "repetition-loop", turns: 6, elapsedMs: 1500, runId, frozen: false });
 	assert.match(notice.content[0].text, /paused/i);
 	assert.match(notice.content[0].text, /resume/i);
 	assert.match(notice.content[0].text, /cancel/i);
@@ -1641,6 +1641,36 @@ test("resume action errors on a run that is not paused", async () => {
 	assert.equal(missing.isError, true);
 	assert.match(missing.content[0].text, /runId/i);
 	h.resolveRun();
+	await flushD();
+	await h.emit("session_shutdown");
+});
+
+test("resume action rejects an empty extension (no extraTurns, no extraMs)", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	let pausePromise: Promise<any> | undefined;
+	const h = dispatchHarness(null, {
+		getPauseOnGuards: () => ["repetition-loop", "turn-budget-exhausted"],
+		runAgent: (call: any) => {
+			call.registerKill?.(() => finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" })));
+			return new Promise<SingleResult>((resolve) => {
+				finishRun = resolve;
+				pausePromise = call.pause({ guard: "repetition-loop", turns: 3, elapsedMs: 10 });
+			});
+		},
+	});
+	const accepted = await h.execute({ agent: "scout", task: "empty resume" });
+	const runId = accepted.details.accepted[0].runId;
+	const zero = await h.execute({ action: "resume", runId, extraTurns: 0, extraMs: 0 });
+	assert.equal(zero.isError, true);
+	assert.match(zero.content[0].text, /resume requires extraTurns or extraMs/);
+	const missing = await h.execute({ action: "resume", runId });
+	assert.equal(missing.isError, true);
+	assert.match(missing.content[0].text, /resume requires extraTurns or extraMs/);
+	const resumed = await h.execute({ action: "resume", runId, extraTurns: 1 });
+	assert.match(resumed.content[0].text, /Resumed run/);
+	const outcome = await pausePromise!;
+	assert.deepEqual(outcome, { extraTurns: 1, extraMs: 0 });
+	finishRun(singleResult({ completedNormally: true, exitCode: 0, stopReason: "stop" }));
 	await flushD();
 	await h.emit("session_shutdown");
 });
@@ -2348,6 +2378,36 @@ test("RPC pauses at turn-budget-exhausted and resumes with extra turns", { timeo
 	const result = await run;
 	assert.equal(result.completedNormally, true, JSON.stringify(result));
 	assert.equal(result.stopReason, "stop");
+});
+
+test("RPC pause forgives turns emitted while paused and never re-pauses on the stale count", { timeout: 5000 }, async (t) => {
+	const pauseReasons: any[] = [];
+	let resumePause!: (outcome: any) => void;
+	const h = rpcProgressHarness(t, "budget-pause-burst", {
+		maxTurns: 2,
+		pauseOnGuards: ["turn-budget-exhausted"],
+		pause: (reason: any) => {
+			pauseReasons.push(reason);
+			return new Promise((resolve) => { resumePause = resolve; });
+		},
+	});
+	const run = runSingleAgent(h.options as any);
+	const reason = await waitForCondition(() => pauseReasons[0]);
+	assert.equal(reason.guard, "turn-budget-exhausted");
+	assert.equal(reason.turns, 7, "pause fires at maxTurns + TURN_BUDGET_GRACE");
+	assert.equal(reason.frozen, true, "the RPC child is frozen while paused");
+	// Let the already-buffered turn_end lines drain while the run is paused.
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	// +3 turns over the effective count at pause (hard limit 7 + 3 = 10). The
+	// child emits one more turn after the resume: effective 8 stays under the
+	// limit, while charging the 3 paused turns would put it at 11 and re-pause.
+	resumePause({ extraTurns: 3 });
+	fs.writeFileSync(path.join(h.directory, "release"), "1");
+	const result = await run;
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	assert.equal(result.usage.turns, 11, "the turns still count as real usage");
+	assert.equal(pauseReasons.length, 1, "no re-pause on the stale count");
 });
 
 test("RPC hard-kills a guard that is not in pauseOnGuards", { timeout: 5000 }, async (t) => {

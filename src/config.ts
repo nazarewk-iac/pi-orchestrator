@@ -27,9 +27,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import * as jsonc from "jsonc-parser";
 
-import { DEFAULT_CONFIG, THINKING_LEVELS, type BuiltinFleetEntry, type OrchestratorConfig } from "./config-schema.ts";
+import { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS, type BuiltinFleetEntry, type OrchestratorConfig } from "./config-schema.ts";
 
-export { DEFAULT_CONFIG, THINKING_LEVELS };
+export { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS };
 export type { BuiltinFleetEntry, OrchestratorConfig };
 
 const CONFIG_FILENAME = "orchestrator.jsonc";
@@ -227,7 +227,7 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			stallTimeoutMs: parseStallTimeoutMs(raw.stallTimeoutMs) ?? DEFAULT_CONFIG.stallTimeoutMs,
 			maxDurationMs: parseMaxDurationMs(raw.maxDurationMs) ?? DEFAULT_CONFIG.maxDurationMs,
 			toolTimeoutMs: parseToolTimeoutMs(raw.toolTimeoutMs) ?? DEFAULT_CONFIG.toolTimeoutMs,
-			pauseOnGuards: parsePauseOnGuards(raw.pauseOnGuards) ?? [...DEFAULT_CONFIG.pauseOnGuards],
+			pauseOnGuards: parsePauseOnGuards(raw.pauseOnGuards) ?? [...DEFAULT_PAUSE_ON_GUARDS],
 			pauseExpiryMs: parsePauseExpiryMs(raw.pauseExpiryMs) ?? DEFAULT_CONFIG.pauseExpiryMs,
 		};
 	} catch {
@@ -244,7 +244,7 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			p2pMaxMessages: DEFAULT_CONFIG.p2pMaxMessages,
 			maxDurationMs: DEFAULT_CONFIG.maxDurationMs,
 			toolTimeoutMs: DEFAULT_CONFIG.toolTimeoutMs,
-			pauseOnGuards: [...DEFAULT_CONFIG.pauseOnGuards],
+			pauseOnGuards: [...DEFAULT_PAUSE_ON_GUARDS],
 			pauseExpiryMs: DEFAULT_CONFIG.pauseExpiryMs,
 		};
 	}

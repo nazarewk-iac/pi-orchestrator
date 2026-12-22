@@ -4,6 +4,11 @@ import { Create } from "typebox/value";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
+/** Guards that pause the child and ask the parent instead of hard-killing it.
+ *  One home for the schema default, config normalization and the delegate
+ *  fallback: a deps object without `getPauseOnGuards` must not disable pausing. */
+export const DEFAULT_PAUSE_ON_GUARDS = ["repetition-loop", "turn-budget-exhausted"] as const;
+
 const builtinFleetEntry = Type.Object({
 	thinking: Type.Optional(Type.Enum(THINKING_LEVELS, {
 		description: "Thinking level for this builtin, overriding its shipped frontmatter. Omit to use frontmatter, then normal inheritance. User/project agents of the same name are unaffected. Unsupported model/level combinations are passed to pi.",
@@ -118,7 +123,7 @@ const configDefinition = Type.Object({
 		default: 1_800_000,
 	}),
 	pauseOnGuards: Type.Array(Type.Union([Type.Literal("repetition-loop"), Type.Literal("turn-budget-exhausted")]), {
-		default: ["repetition-loop", "turn-budget-exhausted"],
+		default: [...DEFAULT_PAUSE_ON_GUARDS],
 		description: "Guards that PAUSE the child and ask the parent instead of hard-killing it. Any guard not listed keeps killing.",
 	}),
 	pauseExpiryMs: Type.Number({
