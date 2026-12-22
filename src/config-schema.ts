@@ -102,10 +102,20 @@ const configDefinition = Type.Object({
 		default: 32,
 	}),
 	stallTimeoutMs: Type.Number({
-		description: "Subagent wall-clock stall timeout in milliseconds. Any stdout activity resets it; a silent child is hard-killed with stall-timeout and partial output preserved. Any positive finite number (including decimals); there is no disable switch—use a huge value instead. Invalid runtime values fall back to the default without coercion.",
+		description: "Subagent wall-clock stall timeout in milliseconds. A stall is no progress while NO tool call is open; any stdout activity resets it, and a silent child with no open tool call is hard-killed with stall-timeout and partial output preserved. Any positive finite number (including decimals); there is no disable switch—use a huge value instead. Invalid runtime values fall back to the default without coercion.",
 		exclusiveMinimum: 0,
 		default: 600_000,
 		examples: [120_000],
+	}),
+	maxDurationMs: Type.Number({
+		description: "Hard wall-clock cap per subagent run (ms). Fires stopReason lifespan-exceeded.",
+		exclusiveMinimum: 0,
+		default: 3_600_000,
+	}),
+	toolTimeoutMs: Type.Number({
+		description: "Max time a single tool call may stay open (ms). Silence while a tool is open is not a stall; an open tool past this fires stopReason tool-timeout.",
+		exclusiveMinimum: 0,
+		default: 1_800_000,
 	}),
 	childSessions: Type.Boolean({
 		description: "Keep persistent subagent pi sessions beside the parent's session, named orch: <agent> — <task> and linked to the parent. delegate({action: \"sessions\"}) lists them; partial transcripts survive failure/cancellation. false restores ephemeral children (--no-session).",

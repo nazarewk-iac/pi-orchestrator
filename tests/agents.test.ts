@@ -38,7 +38,7 @@ function withUserDir<T>(userRoot: string, fn: () => T): T {
 	}
 }
 
-const baseConfig: import("../src/config.ts").OrchestratorConfig = { enabled: true, showFleetWidget: true, keepTools: ["delegate"], keepToolOverrides: {}, childBlockedTools: [], childExtensions: [], childContext: { default: "auto", providers: ["brys"], models: [], fullAgents: [] }, forwardParentPrompt: true, builtinFleet: false, modelOverrides: {}, maxTurns: 50, maxConcurrency: 4, maxQueuedRuns: 32, stallTimeoutMs: 600_000, childSessions: true, async: true, delegateBackend: "auto", p2p: false, p2pMaxMessages: 20 };
+const baseConfig: import("../src/config.ts").OrchestratorConfig = { enabled: true, showFleetWidget: true, keepTools: ["delegate"], keepToolOverrides: {}, childBlockedTools: [], childExtensions: [], childContext: { default: "auto", providers: ["brys"], models: [], fullAgents: [] }, forwardParentPrompt: true, builtinFleet: false, modelOverrides: {}, maxTurns: 50, maxConcurrency: 4, maxQueuedRuns: 32, stallTimeoutMs: 600_000, maxDurationMs: 3_600_000, toolTimeoutMs: 1_800_000, childSessions: true, async: true, delegateBackend: "auto", p2p: false, p2pMaxMessages: 20 };
 
 // ── projectAgentDirs ────────────────────────────────────────────────────────
 
@@ -95,6 +95,28 @@ test("discoverAgents: maxTurns accepts 7 and rejects 'seven', 0, 1.5 (no coercio
 	const d1 = byName.get("d");
 	if (!d1) throw new Error("agent d missing");
 	assert.equal(d1.maxTurns, undefined);
+	fs.rmSync(user, { recursive: true, force: true });
+});
+
+test("discoverAgents: maxDurationMs and toolTimeoutMs accept positive ints and reject strings, floats, zero", () => {
+	const user = tempRoot("limits");
+	const agentsDir = path.join(user, "agents");
+	writeAgent(agentsDir, "a.md", { name: "a", description: "ok", maxDurationMs: 1000, toolTimeoutMs: 500 });
+	writeAgent(agentsDir, "b.md", { name: "b", description: "string", maxDurationMs: "soon", toolTimeoutMs: "later" });
+	writeAgent(agentsDir, "c.md", { name: "c", description: "float", maxDurationMs: 1.5, toolTimeoutMs: 2.5 });
+	writeAgent(agentsDir, "d.md", { name: "d", description: "zero", maxDurationMs: 0, toolTimeoutMs: 0 });
+
+	const byName = new Map(withUserDir(user, () => discoverAgents(baseConfig, user)).map((a) => [a.name, a]));
+	const a1 = byName.get("a");
+	if (!a1) throw new Error("agent a missing");
+	assert.equal(a1.maxDurationMs, 1000);
+	assert.equal(a1.toolTimeoutMs, 500);
+	for (const name of ["b", "c", "d"]) {
+		const agent = byName.get(name);
+		if (!agent) throw new Error(`agent ${name} missing`);
+		assert.equal(agent.maxDurationMs, undefined, `${name} maxDurationMs`);
+		assert.equal(agent.toolTimeoutMs, undefined, `${name} toolTimeoutMs`);
+	}
 	fs.rmSync(user, { recursive: true, force: true });
 });
 

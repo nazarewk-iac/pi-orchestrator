@@ -36,6 +36,10 @@ export interface AgentConfig {
 	thinking?: ThinkingLevel;
 	/** Per-agent turn budget override (ADR-0006); positive integer or undefined. */
 	maxTurns?: number;
+	/** Per-agent hard wall-clock cap override (ms); positive integer or undefined. */
+	maxDurationMs?: number;
+	/** Per-agent single-tool open-time cap override (ms); positive integer or undefined. */
+	toolTimeoutMs?: number;
 	systemPrompt: string;
 	source: "project" | "user" | "builtin";
 	filePath: string;
@@ -50,6 +54,8 @@ interface AgentFrontmatter {
 	model?: unknown;
 	thinking?: unknown;
 	maxTurns?: unknown;
+	maxDurationMs?: unknown;
+	toolTimeoutMs?: unknown;
 	hidden?: unknown;
 }
 
@@ -101,6 +107,14 @@ function loadAgentsFromDir(dir: string, source: AgentConfig["source"]): AgentCon
 			maxTurns:
 				typeof frontmatter.maxTurns === "number" && Number.isInteger(frontmatter.maxTurns) && frontmatter.maxTurns > 0
 					? frontmatter.maxTurns
+					: undefined,
+			maxDurationMs:
+				typeof frontmatter.maxDurationMs === "number" && Number.isInteger(frontmatter.maxDurationMs) && frontmatter.maxDurationMs > 0
+					? frontmatter.maxDurationMs
+					: undefined,
+			toolTimeoutMs:
+				typeof frontmatter.toolTimeoutMs === "number" && Number.isInteger(frontmatter.toolTimeoutMs) && frontmatter.toolTimeoutMs > 0
+					? frontmatter.toolTimeoutMs
 					: undefined,
 			systemPrompt: body,
 			source,

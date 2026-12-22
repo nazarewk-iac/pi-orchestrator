@@ -309,6 +309,59 @@ export function installChildResultWriter(pi: any): void {
 	});
 }
 
+export type ChildProgress = {
+	turns: number;
+	toolTurns: number;
+	currentTool: string | null;
+	currentToolStartedAt: number | null;
+	lastEventAt: number;
+	repeatCount: number;
+	updatedAt: number;
+};
+
+/**
+ * Child-side progress writer for the Herdr pane backend: the parent sets
+ * PI_ORCHESTRATOR_PROGRESS_FILE (independent of PI_ORCHESTRATOR_RESULT_FILE),
+ * and this hook atomically writes the child's live progress counters on
+ * message_end and assistant turn_end. Best-effort by design — a failed write
+ * never breaks the child session.
+ */
+export function installChildProgressWriter(pi: any): void {
+	const progressFile = process.env.PI_ORCHESTRATOR_PROGRESS_FILE;
+	if (!progressFile) return;
+	const progress: ChildProgress = {
+		turns: 0,
+		toolTurns: 0,
+		currentTool: null,
+		currentToolStartedAt: null,
+		lastEventAt: Date.now(),
+		repeatCount: 0,
+		updatedAt: Date.now(),
+	};
+	const write = () => {
+		progress.updatedAt = Date.now();
+		try {
+			fs.mkdirSync(path.dirname(progressFile), { recursive: true });
+			const tmp = `${progressFile}.tmp-${process.pid}`;
+			fs.writeFileSync(tmp, JSON.stringify(progress, null, 2));
+			fs.renameSync(tmp, progressFile);
+		} catch {
+			/* best-effort progress file */
+		}
+	};
+	pi.on("message_end", async () => {
+		progress.lastEventAt = Date.now();
+		write();
+	});
+	pi.on("turn_end", async (event: any) => {
+		if (event?.message?.role !== "assistant") return;
+		progress.turns++;
+		if (isToolTurn(event.message, event.toolResults)) progress.toolTurns++;
+		progress.lastEventAt = Date.now();
+		write();
+	});
+}
+
 function installChildWatchdog(): void {
 	const parentPid = process.ppid;
 	const die = (reason: string) => {
@@ -385,6 +438,8 @@ export function buildDelegateDeps(getConfig: () => OrchestratorConfig, onIdle: (
 		getMaxConcurrency: () => getConfig().maxConcurrency,
 		getMaxQueuedRuns: () => getConfig().maxQueuedRuns,
 		getStallTimeoutMs: () => getConfig().stallTimeoutMs,
+		getMaxDurationMs: () => getConfig().maxDurationMs,
+		getToolTimeoutMs: () => getConfig().toolTimeoutMs,
 		// Global child-side block list (ADR-0007); unioned with per-agent
 		// blockTools inside delegate.ts resolveBlockedTools.
 		getChildBlockedTools: () => getConfig().childBlockedTools,
@@ -434,6 +489,7 @@ export default function (pi: any) {
 		installChildToolGate(pi);
 		installChildParentPrompt(pi);
 		installChildResultWriter(pi);
+		installChildProgressWriter(pi);
 		// p2p (ADR-0022): the parent passes the socket, token and run id; with
 		// none of them the tool is not registered at all.
 		registerPeerTool(pi);

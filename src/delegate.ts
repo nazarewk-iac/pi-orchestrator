@@ -129,6 +129,12 @@ const RPC_SETUP_TIMEOUT_MS = 10_000;
 /** Stall watchdog default (ADR-0006): orchestrator.json `stallTimeoutMs`
  *  (via deps.getStallTimeoutMs) overrides this. */
 const DEFAULT_STALL_TIMEOUT_MS = 600_000;
+/** Hard wall-clock cap default: orchestrator.json `maxDurationMs`
+ *  (via deps.getMaxDurationMs) overrides this. */
+const DEFAULT_MAX_DURATION_MS = 3_600_000;
+/** Single-tool open-time cap default: orchestrator.json `toolTimeoutMs`
+ *  (via deps.getToolTimeoutMs) overrides this. */
+const DEFAULT_TOOL_TIMEOUT_MS = 1_800_000;
 /** How often the stall watchdog checks for silence. */
 const STALL_CHECK_INTERVAL_MS = 15_000;
 
@@ -610,13 +616,22 @@ function getFinalOutput(messages: Message[]): string {
  * Failure is state-based, never exit-code-based: RPC children are killed
  * (SIGTERM) right after agent_settled, so their exit code is not meaningful.
  */
+/** Stop reasons that mean the run was killed by a watchdog (first killer
+ *  wins; a trailing message_end must not overwrite them). */
+export const KILLER_STOP_REASONS: ReadonlySet<string> = new Set([
+	"turn-budget-exhausted",
+	"stall-timeout",
+	"lifespan-exceeded",
+	"tool-timeout",
+	"repetition-loop",
+]);
+
 /** Stop reasons that mean the run ended badly (as opposed to transiently, e.g.
  *  the child's mid-run `"toolUse"`). */
 const FAILURE_STOP_REASONS = new Set([
+	...KILLER_STOP_REASONS,
 	"error",
 	"aborted",
-	"turn-budget-exhausted",
-	"stall-timeout",
 	"timeout",
 	"no_result",
 	"blocked",
@@ -699,10 +714,10 @@ function statusIcon(theme: { fg(color: any, text: string): string }, status: Tas
 }
 
 function getResultOutput(result: SingleResult): string {
-	// Budget-exhausted and stall-killed runs report the reason AND everything
+	// Budget-exhausted, stall-killed and other watchdog-killed runs report the reason AND everything
 	// captured so far.
 	let output: string;
-	if (result.stopReason === "turn-budget-exhausted" || result.stopReason === "stall-timeout") {
+	if (result.stopReason && KILLER_STOP_REASONS.has(result.stopReason)) {
 		const partial = getFinalOutput(result.messages);
 		const reason = result.errorMessage || "Run was killed";
 		output = partial ? `${reason}\n\nPartial output:\n${partial}` : reason;
@@ -1135,6 +1150,8 @@ export interface RunSingleAgentOptions {
 	task: string;
 	maxTurns: number;
 	stallTimeoutMs: number;
+	maxDurationMs: number;
+	toolTimeoutMs: number;
 	blockedTools: string[];
 	extensions: string[];
 	/** Parent's pre-policy system prompt to append (config
@@ -1500,8 +1517,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 						// overwrite "stall-timeout"/"turn-budget-exhausted").
 						if (
 							msg.stopReason &&
-							currentResult.stopReason !== "turn-budget-exhausted" &&
-							currentResult.stopReason !== "stall-timeout" &&
+							!(currentResult.stopReason && KILLER_STOP_REASONS.has(currentResult.stopReason)) &&
 							!killing
 						) {
 							currentResult.stopReason = msg.stopReason;
@@ -2395,8 +2411,7 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 				parsed.stopReason === "length" ||
 				parsed.stopReason === "toolUse" ||
 				parsed.stopReason === "deferred" ||
-				parsed.stopReason === "turn-budget-exhausted" ||
-				parsed.stopReason === "stall-timeout";
+				(!!parsed.stopReason && KILLER_STOP_REASONS.has(parsed.stopReason));
 			const failed = parsed.aborted || failedStopReason || emptyText;
 			currentResult.completedNormally = !failed;
 			currentResult.stopReason = parsed.aborted
@@ -2738,6 +2753,12 @@ export interface DelegateDeps {
 	/** Stall timeout in ms from orchestrator.json `stallTimeoutMs` (ADR-0006).
 	 *  Falls back to 10 minutes. */
 	getStallTimeoutMs?: () => number;
+	/** Hard wall-clock cap in ms from orchestrator.json `maxDurationMs`.
+	 *  Falls back to 1 hour. */
+	getMaxDurationMs?: () => number;
+	/** Single-tool open-time cap in ms from orchestrator.json `toolTimeoutMs`.
+	 *  Falls back to 30 minutes. */
+	getToolTimeoutMs?: () => number;
 	/** Shared parent-session admission limits, read on dispatch/slot release. */
 	getMaxConcurrency?: () => number;
 	getMaxQueuedRuns?: () => number;
@@ -3324,6 +3345,8 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 							agentName: task.agent, agentConfig: agent, task: task.task,
 							maxTurns: agent.maxTurns ?? deps.getMaxTurns?.() ?? DEFAULT_MAX_TURNS,
 							stallTimeoutMs: deps.getStallTimeoutMs?.() ?? DEFAULT_STALL_TIMEOUT_MS,
+							maxDurationMs: agent.maxDurationMs ?? deps.getMaxDurationMs?.() ?? DEFAULT_MAX_DURATION_MS,
+							toolTimeoutMs: agent.toolTimeoutMs ?? deps.getToolTimeoutMs?.() ?? DEFAULT_TOOL_TIMEOUT_MS,
 							blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
 							extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
 							cwd: task.cwd, step: hasChain ? index + 1 : undefined,

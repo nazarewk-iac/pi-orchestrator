@@ -64,6 +64,8 @@ function herdrHarness(
 		task: "test task",
 		maxTurns: 20,
 		stallTimeoutMs: 5000,
+		maxDurationMs: 3600000,
+		toolTimeoutMs: 1800000,
 		blockedTools: [],
 		extensions: [],
 		parentPrompt: undefined,

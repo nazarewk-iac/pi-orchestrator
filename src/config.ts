@@ -225,6 +225,8 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			p2p: typeof raw.p2p === "boolean" ? raw.p2p : DEFAULT_CONFIG.p2p,
 			p2pMaxMessages: parseSafeInteger(raw.p2pMaxMessages, 1) ?? DEFAULT_CONFIG.p2pMaxMessages,
 			stallTimeoutMs: parseStallTimeoutMs(raw.stallTimeoutMs) ?? DEFAULT_CONFIG.stallTimeoutMs,
+			maxDurationMs: parseMaxDurationMs(raw.maxDurationMs) ?? DEFAULT_CONFIG.maxDurationMs,
+			toolTimeoutMs: parseToolTimeoutMs(raw.toolTimeoutMs) ?? DEFAULT_CONFIG.toolTimeoutMs,
 		};
 	} catch {
 		return {
@@ -238,6 +240,8 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			maxTurns: DEFAULT_CONFIG.maxTurns,
 			p2p: DEFAULT_CONFIG.p2p,
 			p2pMaxMessages: DEFAULT_CONFIG.p2pMaxMessages,
+			maxDurationMs: DEFAULT_CONFIG.maxDurationMs,
+			toolTimeoutMs: DEFAULT_CONFIG.toolTimeoutMs,
 		};
 	}
 }
@@ -273,6 +277,18 @@ function parseSafeInteger(value: unknown, minimum: number): number | undefined {
  *  zero, negatives, NaN, Infinity — no coercion). No disable switch: to disable
  *  the stall watchdog, set a huge value instead. */
 function parseStallTimeoutMs(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Positive number (floats allowed — ms precision) or undefined; same strict
+ *  validation as parseStallTimeoutMs. */
+function parseMaxDurationMs(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Positive number (floats allowed — ms precision) or undefined; same strict
+ *  validation as parseStallTimeoutMs. */
+function parseToolTimeoutMs(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 

@@ -164,6 +164,28 @@ test("loadConfig: stallTimeoutMs accepts positive numbers including decimals (ms
 	});
 });
 
+test("loadConfig: maxDurationMs rejects '600' (string), -1, 0 and NaN, falls back to default 3600000", () => {
+	for (const bad of ["600", -1, 0, NaN]) {
+		withConfigFile({ maxDurationMs: bad }, () => {
+			assert.equal(loadConfig().maxDurationMs, 3600000, `maxDurationMs=${String(bad)} must fall back to 3600000`);
+		});
+	}
+	withConfigFile({ maxDurationMs: 120000 }, () => {
+		assert.equal(loadConfig().maxDurationMs, 120000);
+	});
+});
+
+test("loadConfig: toolTimeoutMs rejects '600' (string), -1, 0 and NaN, falls back to default 1800000", () => {
+	for (const bad of ["600", -1, 0, NaN]) {
+		withConfigFile({ toolTimeoutMs: bad }, () => {
+			assert.equal(loadConfig().toolTimeoutMs, 1800000, `toolTimeoutMs=${String(bad)} must fall back to 1800000`);
+		});
+	}
+	withConfigFile({ toolTimeoutMs: 90000 }, () => {
+		assert.equal(loadConfig().toolTimeoutMs, 90000);
+	});
+});
+
 test("loadConfig: missing file yields full defaults", () => {
 	withConfigFile(null, () => {
 		const config = loadConfig();
@@ -182,6 +204,8 @@ test("loadConfig: missing file yields full defaults", () => {
 			maxConcurrency: 4,
 			maxQueuedRuns: 32,
 			stallTimeoutMs: 600000,
+			maxDurationMs: 3600000,
+			toolTimeoutMs: 1800000,
 			childSessions: true,
 			async: true,
 			delegateBackend: "auto",

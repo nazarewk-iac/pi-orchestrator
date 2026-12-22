@@ -15,7 +15,7 @@ function harness(t: { after: (fn: () => void) => void }, scenario: string, overr
 		defaultCwd: directory,
 		dispatchDefaults: { model: "test/model", thinkingLevel: "low" },
 		agents: [{ name: "worker", description: "test worker", source: "project", filePath: "worker.md", systemPrompt: "", tools: ["read"] }],
-		agentName: "worker", task: "test task", maxTurns: 20, stallTimeoutMs: 2000,
+		agentName: "worker", task: "test task", maxTurns: 20, stallTimeoutMs: 2000, maxDurationMs: 3600000, toolTimeoutMs: 1800000,
 		blockedTools: [], extensions: ["fixture-extension"], parentPrompt: undefined,
 		getAllTools: () => [], cwd: undefined, step: undefined, signal: undefined, onUpdate: undefined,
 		makeDetails: (results) => ({ mode: "single", results }),
