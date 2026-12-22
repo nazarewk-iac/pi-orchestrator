@@ -227,6 +227,8 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			stallTimeoutMs: parseStallTimeoutMs(raw.stallTimeoutMs) ?? DEFAULT_CONFIG.stallTimeoutMs,
 			maxDurationMs: parseMaxDurationMs(raw.maxDurationMs) ?? DEFAULT_CONFIG.maxDurationMs,
 			toolTimeoutMs: parseToolTimeoutMs(raw.toolTimeoutMs) ?? DEFAULT_CONFIG.toolTimeoutMs,
+			pauseOnGuards: parsePauseOnGuards(raw.pauseOnGuards) ?? [...DEFAULT_CONFIG.pauseOnGuards],
+			pauseExpiryMs: parsePauseExpiryMs(raw.pauseExpiryMs) ?? DEFAULT_CONFIG.pauseExpiryMs,
 		};
 	} catch {
 		return {
@@ -242,6 +244,8 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			p2pMaxMessages: DEFAULT_CONFIG.p2pMaxMessages,
 			maxDurationMs: DEFAULT_CONFIG.maxDurationMs,
 			toolTimeoutMs: DEFAULT_CONFIG.toolTimeoutMs,
+			pauseOnGuards: [...DEFAULT_CONFIG.pauseOnGuards],
+			pauseExpiryMs: DEFAULT_CONFIG.pauseExpiryMs,
 		};
 	}
 }
@@ -290,6 +294,25 @@ function parseMaxDurationMs(value: unknown): number | undefined {
  *  validation as parseStallTimeoutMs. */
 function parseToolTimeoutMs(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Positive number (floats allowed — ms precision) or undefined; same strict
+ *  validation as parseStallTimeoutMs. */
+function parsePauseExpiryMs(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** Pause guard list or undefined. Every entry must be one of the two known
+ *  guard literals; duplicates are removed. Any unknown entry makes the whole
+ *  value invalid so the caller falls back to the default. */
+function parsePauseOnGuards(value: unknown): OrchestratorConfig["pauseOnGuards"] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: OrchestratorConfig["pauseOnGuards"] = [];
+	for (const entry of value) {
+		if (entry !== "repetition-loop" && entry !== "turn-budget-exhausted") return undefined;
+		if (!out.includes(entry)) out.push(entry);
+	}
+	return out;
 }
 
 export function saveConfig(config: OrchestratorConfig, cwd: string = process.cwd()): void {

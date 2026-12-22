@@ -3,7 +3,30 @@ import { randomUUID } from "node:crypto";
 import type { SingleResult } from "./delegate.ts";
 
 export type RunMode = "single" | "parallel" | "chain";
-export type RunState = "queued" | "running" | "delivery-pending" | "delivery-failed";
+export type RunState = "queued" | "running" | "paused" | "delivery-pending" | "delivery-failed";
+/** Guards that can pause a child and ask the parent instead of hard-killing it. */
+export type PauseGuard = "repetition-loop" | "turn-budget-exhausted";
+/** Why a run was paused, captured at the guard that fired. */
+export interface PauseReason {
+	guard: PauseGuard;
+	turns: number;
+	elapsedMs: number;
+}
+/** Resolution of a pause: the parent's extension on resume, or expired when
+ *  the expiry timer, cancel or abort ended the pause. */
+export interface PauseOutcome {
+	extraTurns?: number;
+	extraMs?: number;
+	expired?: boolean;
+}
+/** Result of resuming a paused run. */
+export interface ResumedRun {
+	runId: number;
+	agent: string;
+	state: RunState;
+	extraTurns: number;
+	extraMs: number;
+}
 export interface RunProgress {
 	turns: number;
 	toolTurns: number;
@@ -47,6 +70,8 @@ export interface RunWatcherDeps {
 	/** Exactly once per run, after the outcome is final (for session accounting). */
 	onSettled?(result: SingleResult, durationMs?: number): void;
 	limits?(): { maxConcurrency: number; maxQueuedRuns: number };
+	/** How long a paused child is held before the expiry kill fires (ms). */
+	pauseExpiryMs?(): number;
 }
 export interface RunWatcherStartInput {
 	runId: number;
@@ -62,6 +87,11 @@ export interface RunWatcherStartInput {
 		/** Delivers a steering message to the live child. Returns false when the
 		 *  child is no longer accepting input (settling, killed). */
 		registerSteer?(steer: (message: string) => boolean): void;
+		/** Pause the run for the parent: state becomes "paused", the concurrency
+		 *  slot is released, and the returned promise resolves with the parent's
+		 *  extension on resume or `{expired: true}` when the expiry timer, cancel
+		 *  or abort ends the pause. */
+		pause?(reason: PauseReason): Promise<PauseOutcome>;
 		onProgress(progress: RunProgress): void;
 	}): Promise<SingleResult>;
 }
@@ -85,6 +115,9 @@ export interface RunWatcher {
 	entries(): Array<AcceptedRun & { elapsedMs: number; deliveryError?: string }>;
 	snapshot(): RunningTask[];
 	cancel(runId: number): { ok: true } | { ok: false; error: string };
+	/** Resume a paused run with the parent's extension; clears the expiry timer
+	 *  and resolves the runner's pause promise. Throws when the run is not paused. */
+	resume(runId: number, extension?: { extraTurns?: number; extraMs?: number }): ResumedRun;
 	/** Deliver a steering message to a running child (ADR-0022). */
 	steer(runId: number, message: string): { ok: true; agent: string } | { ok: false; error: string };
 	/** Agent and persistent session of a run, live or retained (ADR-0011/0022). */
@@ -118,6 +151,21 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		cancelled: boolean;
 		aborted: boolean;
 		started: boolean;
+		/** True while this record occupies one of the maxConcurrency slots. */
+		holdsSlot: boolean;
+		/** Pause bookkeeping: reason, expiry timer, and the promise/resolver the
+		 *  runner awaits. Cleared on resume, expiry, cancel, abort or finish. */
+		paused?: {
+			reason: PauseReason;
+			timer: ReturnType<typeof setTimeout>;
+			promise: Promise<PauseOutcome>;
+			resolve(outcome: PauseOutcome): void;
+		};
+		/** Set when the expiry timer fired: the outcome becomes paused-expired. */
+		pauseExpired: boolean;
+		/** Cumulative extensions granted by the parent (turns and ms). */
+		extraTurns: number;
+		extraMs: number;
 		/** When the run left the queue, so throughput excludes waiting. */
 		startedAt?: number;
 		settled: boolean;
@@ -154,7 +202,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 	function publish() {
 		// UI callbacks never own settlement or prevent a Result submission.
 		try { deps.onChange?.(); } catch { /* unavailable UI */ }
-		const hasWork = active > 0 || [...records.values()].some((r) => r.state === "queued");
+		const hasWork = active > 0 || [...records.values()].some((r) => r.state === "queued" || r.state === "paused");
 		if (busy && !hasWork) {
 			busy = false;
 			try { deps.onIdle(); } catch { /* idle UI is not outcome delivery */ }
@@ -164,6 +212,42 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		if (!record.kill || record.killIssued) return;
 		record.killIssued = true;
 		try { record.kill(); } catch { /* runner still settles through its promise */ }
+	}
+	function pauseExpiryLimit(): number {
+		const value = deps.pauseExpiryMs?.();
+		return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 900_000;
+	}
+	/** Clear a pending pause timer and unblock the runner's await. */
+	function settlePause(record: Record, outcome: PauseOutcome) {
+		const paused = record.paused;
+		if (!paused) return;
+		clearTimeout(paused.timer);
+		record.paused = undefined;
+		paused.resolve(outcome);
+	}
+	/** Hold the run, release its concurrency slot, and arm the expiry kill. */
+	function pauseRun(record: Record, reason: PauseReason): Promise<PauseOutcome> {
+		if (record.settled || record.aborted) return Promise.resolve({ expired: true });
+		if (record.paused) return record.paused.promise;
+		let resolve!: (outcome: PauseOutcome) => void;
+		const promise = new Promise<PauseOutcome>((done) => { resolve = done; });
+		const timer = setTimeout(() => expirePause(record), pauseExpiryLimit());
+		timer.unref?.();
+		record.paused = { reason, timer, promise, resolve };
+		record.state = "paused";
+		if (record.holdsSlot) { record.holdsSlot = false; active--; }
+		publish();
+		drain();
+		return promise;
+	}
+	/** Expiry timer fire: mark the terminal outcome and kill through the normal path. */
+	function expirePause(record: Record) {
+		if (!record.paused || record.settled) return;
+		record.pauseExpired = true;
+		settlePause(record, { expired: true });
+		if (record.state === "paused") record.state = "running";
+		kill(record);
+		publish();
 	}
 	function delivery(record: Record): RunDelivery {
 		return {
@@ -202,10 +286,15 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 	function finish(record: Record, result: SingleResult) {
 		if (record.settled) return;
 		record.settled = true;
-		if (record.started) active--;
+		settlePause(record, { expired: true });
+		if (record.holdsSlot) { record.holdsSlot = false; active--; }
 		if (record.cancelled || record.aborted) result = {
 			...result, completedNormally: false, stopReason: "aborted",
 			errorMessage: record.cancelled ? "Cancelled by orchestrator." : "Parent session aborted.",
+		};
+		else if (record.pauseExpired) result = {
+			...result, completedNormally: false, stopReason: "paused-expired",
+			errorMessage: result.errorMessage ?? "Paused child expired before the parent resumed it.",
 		};
 		record.outcome = result;
 		settledRuns.add(record.input.runId);
@@ -244,6 +333,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 				const record = records.get(queue.shift()!);
 				if (!record || record.settled || record.aborted) continue;
 				record.started = true;
+				record.holdsSlot = true;
 				record.startedAt = deps.now();
 				record.state = "running";
 				active++;
@@ -259,6 +349,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 							if (record.settled) return;
 							record.steer = handle;
 						},
+						pause: (reason) => pauseRun(record, reason),
 						onProgress: (progress) => {
 							if (record.settled) return;
 							record.progress = { ...progress };
@@ -294,7 +385,8 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			const record: Record = {
 				input, acceptedAt: deps.now(), controller: new AbortController(),
 				state: "queued", started: false, settled: false, cancelled: false, aborted: false,
-				killIssued: false, progress: emptyProgress(), deliveryId: randomUUID(), deliveryAttempt: 0, resolve, result,
+				killIssued: false, holdsSlot: false, pauseExpired: false, extraTurns: 0, extraMs: 0,
+				progress: emptyProgress(), deliveryId: randomUUID(), deliveryAttempt: 0, resolve, result,
 			};
 			records.set(input.runId, record);
 			queue.push(input.runId);
@@ -399,6 +491,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			const record = records.get(runId);
 			if (!record || record.settled) return { ok: false, error: `No live run with id ${runId}. Finished runs cannot be cancelled; use {action: "status"} to list runs.` };
 			record.cancelled = true;
+			settlePause(record, { expired: true });
 			record.controller.abort();
 			kill(record);
 			if (!record.started) {
@@ -409,6 +502,27 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			publish();
 			return { ok: true };
 		},
+		resume(runId, extension = {}) {
+			const record = records.get(runId);
+			if (!record || !record.paused) throw new Error(`Run ${runId} is not paused.`);
+			const extraTurns = typeof extension.extraTurns === "number" && Number.isFinite(extension.extraTurns) && extension.extraTurns > 0
+				? Math.floor(extension.extraTurns) : 0;
+			const extraMs = typeof extension.extraMs === "number" && Number.isFinite(extension.extraMs) && extension.extraMs > 0
+				? extension.extraMs : 0;
+			record.extraTurns += extraTurns;
+			record.extraMs += extraMs;
+			const paused = record.paused;
+			clearTimeout(paused.timer);
+			record.paused = undefined;
+			record.state = "running";
+			// Re-acquire by bypass: the child is still alive and must continue even
+			// when maxConcurrency was filled while it was paused.
+			record.holdsSlot = true;
+			active++;
+			paused.resolve({ extraTurns, extraMs });
+			publish();
+			return { runId: record.input.runId, agent: record.input.agent, state: record.state, extraTurns, extraMs };
+		},
 		abortAll() {
 			aborting = true;
 			const current = [...records.values()];
@@ -417,6 +531,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			queue.length = 0;
 			try {
 				for (const record of current) {
+					settlePause(record, { expired: true });
 					if (record.settled) { records.delete(record.input.runId); continue; }
 					record.controller.abort();
 					kill(record);

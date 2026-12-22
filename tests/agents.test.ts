@@ -38,7 +38,7 @@ function withUserDir<T>(userRoot: string, fn: () => T): T {
 	}
 }
 
-const baseConfig: import("../src/config.ts").OrchestratorConfig = { enabled: true, showFleetWidget: true, keepTools: ["delegate"], keepToolOverrides: {}, childBlockedTools: [], childExtensions: [], childContext: { default: "auto", providers: ["brys"], models: [], fullAgents: [] }, forwardParentPrompt: true, builtinFleet: false, modelOverrides: {}, maxTurns: 50, maxConcurrency: 4, maxQueuedRuns: 32, stallTimeoutMs: 600_000, maxDurationMs: 3_600_000, toolTimeoutMs: 1_800_000, childSessions: true, async: true, delegateBackend: "auto", p2p: false, p2pMaxMessages: 20 };
+const baseConfig: import("../src/config.ts").OrchestratorConfig = { enabled: true, showFleetWidget: true, keepTools: ["delegate"], keepToolOverrides: {}, childBlockedTools: [], childExtensions: [], childContext: { default: "auto", providers: ["brys"], models: [], fullAgents: [] }, forwardParentPrompt: true, builtinFleet: false, modelOverrides: {}, maxTurns: 50, maxConcurrency: 4, maxQueuedRuns: 32, stallTimeoutMs: 600_000, maxDurationMs: 3_600_000, toolTimeoutMs: 1_800_000, pauseOnGuards: ["repetition-loop", "turn-budget-exhausted"], pauseExpiryMs: 900_000, childSessions: true, async: true, delegateBackend: "auto", p2p: false, p2pMaxMessages: 20 };
 
 // ── projectAgentDirs ────────────────────────────────────────────────────────
 

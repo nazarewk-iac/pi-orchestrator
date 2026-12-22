@@ -52,6 +52,7 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 		runId: number;
 		killCalls(): number[];
 		registerLater(): void;
+		pause(reason: { guard: "repetition-loop" | "turn-budget-exhausted"; turns: number; elapsedMs: number }): Promise<{ extraTurns?: number; extraMs?: number; expired?: boolean }>;
 		settle(result?: Partial<SingleResult>): void;
 		reject(error: Error): void;
 		started(): boolean;
@@ -69,6 +70,7 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 		let settleRun: ((result: SingleResult) => void) | undefined;
 		let rejectRun: ((error: Error) => void) | undefined;
 		let lateRegisterKill: (() => void) | undefined;
+		let pauseRun: ((reason: { guard: "repetition-loop" | "turn-budget-exhausted"; turns: number; elapsedMs: number }) => Promise<{ extraTurns?: number; extraMs?: number; expired?: boolean }>) | undefined;
 		const accepted = watcher.start({
 			runId,
 			agent,
@@ -80,6 +82,7 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 					settleRun = (result) => resolve(result);
 					rejectRun = reject;
 					lateRegisterKill = () => opts.registerKill(() => killCalls.push(1));
+					pauseRun = opts.pause;
 					if (!overrides.deferKill) opts.registerKill(() => killCalls.push(1)); // default: register immediately
 				}),
 		});
@@ -88,6 +91,7 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 			runId,
 			killCalls: () => killCalls,
 			registerLater: () => lateRegisterKill!(),
+			pause: (reason) => pauseRun!(reason),
 			settle: (result: Partial<SingleResult> = {}) => settleRun?.(makeResult({ agent, ...result })),
 			reject: (error) => rejectRun!(error),
 			started: () => settleRun !== undefined,
@@ -545,4 +549,83 @@ test("pump admits queued runs when maxConcurrency is raised mid-session", async 
 	b.settle();
 	a.settle();
 	await h.finishAll();
+});
+
+// ── Pause / resume lifecycle ────────────────────────────────────────────────
+
+test("pause marks the run paused and resume clears the timer, resolves the extension and restores running", async () => {
+	const h = makeWatcher({ pauseExpiryMs: () => 50 });
+	const run = h.startManual({ runId: 1 });
+	let resolved: any;
+	run.pause({ guard: "repetition-loop", turns: 7, elapsedMs: 1234 }).then((outcome) => { resolved = outcome; });
+	assert.equal(h.watcher.entries()[0].state, "paused");
+	assert.equal(h.watcher.snapshot()[0].state, "paused");
+	const resumed = h.watcher.resume(run.runId, { extraTurns: 5, extraMs: 2000 });
+	assert.equal(resumed.state, "running");
+	assert.equal(resumed.extraTurns, 5);
+	assert.equal(resumed.extraMs, 2000);
+	assert.equal(h.watcher.entries()[0].state, "running");
+	await flush();
+	assert.deepEqual(resolved, { extraTurns: 5, extraMs: 2000 });
+	// The expiry timer was cleared: no kill fires even past the expiry window.
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	assert.equal(run.killCalls().length, 0, "resume cleared the expiry timer");
+	run.settle();
+	await h.finishAll();
+});
+
+test("resume throws when the run is not paused or unknown", () => {
+	const h = makeWatcher();
+	const run = h.startManual({ runId: 1 });
+	assert.throws(() => h.watcher.resume(run.runId), /not paused/);
+	assert.throws(() => h.watcher.resume(99), /not paused/);
+	run.settle();
+});
+
+test("pause expiry fires the kill path and settles the run with paused-expired", async () => {
+	const h = makeWatcher({ pauseExpiryMs: () => 5 });
+	const run = h.startManual({ runId: 1 });
+	let outcome: any;
+	run.pause({ guard: "turn-budget-exhausted", turns: 55, elapsedMs: 9000 }).then((o) => { outcome = o; });
+	await new Promise((resolve) => setTimeout(resolve, 25));
+	assert.equal(run.killCalls().length, 1, "expiry called the existing kill path");
+	await flush();
+	assert.deepEqual(outcome, { expired: true });
+	run.settle();
+	await flush();
+	assert.equal(h.deliveries.length, 1);
+	assert.equal(h.deliveries[0].result.stopReason, "paused-expired");
+	assert.equal(h.deliveries[0].result.completedNormally, false);
+});
+
+test("pause releases the concurrency slot so a queued run starts, and resume bypasses the limit", async () => {
+	const limits = { maxConcurrency: 1, maxQueuedRuns: 4 };
+	const h = makeWatcher({ limits: () => ({ ...limits }) });
+	const a = h.startManual({ runId: 1 });
+	const b = h.startManual({ runId: 2, mode: "parallel" });
+	assert.deepEqual(h.watcher.entries().map((r) => r.state), ["running", "queued"]);
+	a.pause({ guard: "repetition-loop", turns: 3, elapsedMs: 10 });
+	assert.equal(h.watcher.entries()[0].state, "paused");
+	assert.equal(b.started(), true, "paused run released its slot and the queued run started");
+	assert.deepEqual(h.watcher.entries().map((r) => r.state), ["paused", "running"]);
+	h.watcher.resume(a.runId, { extraTurns: 2 });
+	assert.equal(h.watcher.entries()[0].state, "running");
+	a.settle();
+	b.settle();
+	await h.finishAll();
+});
+
+test("abortAll clears a pending pause timer and unblocks the runner", async () => {
+	const h = makeWatcher({ pauseExpiryMs: () => 20 });
+	const run = h.startManual({ runId: 1 });
+	let outcome: any;
+	run.pause({ guard: "repetition-loop", turns: 1, elapsedMs: 1 }).then((o) => { outcome = o; });
+	h.watcher.abortAll();
+	await flush();
+	assert.deepEqual(outcome, { expired: true });
+	run.settle();
+	await flush();
+	assert.equal(run.killCalls().length, 1, "only abortAll's kill, not the cleared expiry timer");
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	assert.equal(run.killCalls().length, 1, "the cleared pause timer never fired");
 });

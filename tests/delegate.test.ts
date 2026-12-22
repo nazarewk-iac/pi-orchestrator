@@ -628,7 +628,7 @@ test("buildDelegateParams: empty fleet omits the enum (free-form, no empty-enum 
 
 test("buildDelegateParams: discovery/control actions include steering, follow-up and explicit Result retry", () => {
 	const params = buildDelegateParams(FLEET);
-	assert.deepEqual((params.properties.action as any).enum, ["list", "sessions", "status", "cancel", "steer", "follow-up", "rooms", "retry-delivery"]);
+	assert.deepEqual((params.properties.action as any).enum, ["list", "sessions", "status", "cancel", "resume", "steer", "follow-up", "rooms", "retry-delivery"]);
 });
 
 test("agentNameParam: description carries the valid names so models without enum support still see them", () => {

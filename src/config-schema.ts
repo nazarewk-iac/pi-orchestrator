@@ -117,6 +117,15 @@ const configDefinition = Type.Object({
 		exclusiveMinimum: 0,
 		default: 1_800_000,
 	}),
+	pauseOnGuards: Type.Array(Type.Union([Type.Literal("repetition-loop"), Type.Literal("turn-budget-exhausted")]), {
+		default: ["repetition-loop", "turn-budget-exhausted"],
+		description: "Guards that PAUSE the child and ask the parent instead of hard-killing it. Any guard not listed keeps killing.",
+	}),
+	pauseExpiryMs: Type.Number({
+		exclusiveMinimum: 0,
+		default: 900000,
+		description: "How long a paused child is held (ms) before the default kill fires. Covers a slow or absent parent.",
+	}),
 	childSessions: Type.Boolean({
 		description: "Keep persistent subagent pi sessions beside the parent's session, named orch: <agent> — <task> and linked to the parent. delegate({action: \"sessions\"}) lists them; partial transcripts survive failure/cancellation. false restores ephemeral children (--no-session).",
 		default: true,

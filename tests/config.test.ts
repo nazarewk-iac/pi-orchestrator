@@ -186,6 +186,42 @@ test("loadConfig: toolTimeoutMs rejects '600' (string), -1, 0 and NaN, falls bac
 	});
 });
 
+test("loadConfig: pauseOnGuards defaults to both pausing guards and dedupes a valid override", () => {
+	withConfigFile({}, () => {
+		assert.deepEqual(loadConfig().pauseOnGuards, ["repetition-loop", "turn-budget-exhausted"]);
+	});
+	withConfigFile({ pauseOnGuards: ["turn-budget-exhausted"] }, () => {
+		assert.deepEqual(loadConfig().pauseOnGuards, ["turn-budget-exhausted"]);
+	});
+	withConfigFile({ pauseOnGuards: ["repetition-loop", "repetition-loop", "turn-budget-exhausted"] }, () => {
+		assert.deepEqual(loadConfig().pauseOnGuards, ["repetition-loop", "turn-budget-exhausted"]);
+	});
+	withConfigFile({ pauseOnGuards: [] }, () => {
+		assert.deepEqual(loadConfig().pauseOnGuards, [], "an empty list is a valid opt-out");
+	});
+});
+
+test("loadConfig: pauseOnGuards rejects non-arrays and unknown guard names, falling back to both guards", () => {
+	for (const bad of ["repetition-loop", 0, -1, null, {}, ["stall-timeout"], ["repetition-loop", "stall-timeout"], [42]]) {
+		withConfigFile({ enabled: false, pauseOnGuards: bad }, () => {
+			const config = loadConfig();
+			assert.deepEqual(config.pauseOnGuards, ["repetition-loop", "turn-budget-exhausted"], `pauseOnGuards=${JSON.stringify(bad)}`);
+			assert.equal(config.enabled, false, "invalid pauseOnGuards must not reset other settings");
+		});
+	}
+});
+
+test("loadConfig: pauseExpiryMs rejects non-positive and non-number values, falling back to default 900000", () => {
+	for (const bad of ["600", -1, 0, NaN, Infinity, null]) {
+		withConfigFile({ pauseExpiryMs: bad }, () => {
+			assert.equal(loadConfig().pauseExpiryMs, 900000, `pauseExpiryMs=${String(bad)} must fall back to 900000`);
+		});
+	}
+	withConfigFile({ pauseExpiryMs: 30000 }, () => {
+		assert.equal(loadConfig().pauseExpiryMs, 30000);
+	});
+});
+
 test("loadConfig: missing file yields full defaults", () => {
 	withConfigFile(null, () => {
 		const config = loadConfig();
@@ -206,6 +242,8 @@ test("loadConfig: missing file yields full defaults", () => {
 			stallTimeoutMs: 600000,
 			maxDurationMs: 3600000,
 			toolTimeoutMs: 1800000,
+			pauseOnGuards: ["repetition-loop", "turn-budget-exhausted"],
+			pauseExpiryMs: 900000,
 			childSessions: true,
 			async: true,
 			delegateBackend: "auto",

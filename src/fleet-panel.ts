@@ -66,6 +66,7 @@ export function renderFleetPanel(
 		});
 		groups = tasks.map((task) => {
 			if (task.state === "queued") return [{ text: `${task.agent} · queued`, role: "muted" }];
+			if (task.state === "paused") return [{ text: `${task.agent} · paused`, role: "caution" }];
 			if (task.state === "delivery-pending") return [{ text: `${task.agent} · result pending`, role: "caution" }];
 			if (task.state === "delivery-failed") return [{ text: `${task.agent} · delivery failed`, role: "error" }];
 			return [

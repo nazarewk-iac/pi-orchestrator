@@ -190,7 +190,7 @@ export function livePeekRuns(): PeekEntry[] {
 		.filter((run) => !now || true)
 		.map((run, index) => {
 			const session = peekByRun.get(run.runId);
-			const live = !run.state || run.state === "running" || run.state === "queued";
+			const live = !run.state || run.state === "running" || run.state === "queued" || run.state === "paused";
 			return {
 				key: `live:${run.runId}:${index}`,
 				agent: run.agent,
@@ -242,6 +242,7 @@ export function fleetHeaderLines(tasks: RunningTask[]): [string, string] {
 	const count = (state: string) => tasks.filter((t) => t.state === state).length;
 	const running = tasks.filter((t) => !t.state || t.state === "running").length;
 	const counts = [`${running} running`];
+	if (count("paused")) counts.push(`${count("paused")} paused`);
 	if (count("queued")) counts.push(`${count("queued")} queued`);
 	if (count("delivery-pending")) counts.push(`${count("delivery-pending")} delivery pending`);
 	if (count("delivery-failed")) counts.push(`${count("delivery-failed")} delivery failed`);
@@ -628,6 +629,7 @@ export const KILLER_STOP_REASONS: ReadonlySet<string> = new Set([
 	"lifespan-exceeded",
 	"tool-timeout",
 	"repetition-loop",
+	"paused-expired",
 ]);
 
 /** Stop reasons that mean the run ended badly (as opposed to transiently, e.g.
@@ -2937,14 +2939,16 @@ export function buildDelegateParams(fleetNames: string[], asyncDefault: boolean 
 	return Type.Object({
 		...agentOverrideProperties,
 		room: roomParam,
-		action: Type.Optional(
+			action: Type.Optional(
 			Type.String({
-				enum: ["list", "sessions", "status", "cancel", "steer", "follow-up", "rooms", "retry-delivery"],
+				enum: ["list", "sessions", "status", "cancel", "resume", "steer", "follow-up", "rooms", "retry-delivery"],
 				description:
-					"Discovery/control actions: {action: 'list'} returns the current fleet; {action: 'sessions'} lists this session's persistent subagent sub-sessions; {action: 'status'} lists live runs; {action: 'cancel', runId} stops one queued/running run; {action: 'steer', runId, message} delivers new instructions to a RUNNING child; {action: 'follow-up', runId|sessionId, task} continues a finished child in its own session; {action: 'rooms'} lists chat rooms, {action: 'rooms', room} reads one transcript; {action: 'retry-delivery', runId} explicitly resubmits a retained Result (may duplicate a delayed message, never reruns the Worker). Use these instead of polling.",
+					"Discovery/control actions: {action: 'list'} returns the current fleet; {action: 'sessions'} lists this session's persistent subagent sub-sessions; {action: 'status'} lists live runs; {action: 'cancel', runId} stops one queued/running run; {action: 'resume', runId, extraTurns?, extraMs?} resumes a PAUSED run with an optional budget extension; {action: 'steer', runId, message} delivers new instructions to a RUNNING child; {action: 'follow-up', runId|sessionId, task} continues a finished child in its own session; {action: 'rooms'} lists chat rooms, {action: 'rooms', room} reads one transcript; {action: 'retry-delivery', runId} explicitly resubmits a retained Result (may duplicate a delayed message, never reruns the Worker). Use these instead of polling.",
 			}),
 		),
-		runId: Type.Optional(Type.Number({ description: "Run id (required for cancel, steer, follow-up and retry-delivery)" })),
+		runId: Type.Optional(Type.Number({ description: "Run id (required for cancel, resume, steer, follow-up and retry-delivery)" })),
+		extraTurns: Type.Optional(Type.Integer({ minimum: 0, description: "Extra turns granted when resuming a paused run (action: 'resume')" })),
+		extraMs: Type.Optional(Type.Number({ exclusiveMinimum: 0, description: "Extra wall-clock milliseconds granted when resuming a paused run (action: 'resume')" })),
 		message: Type.Optional(Type.String({ description: "Steering message for a RUNNING child (action: 'steer')" })),
 		async: Type.Optional(
 			Type.Boolean({
@@ -3059,6 +3063,12 @@ export interface DelegateDeps {
 	/** Single-tool no-output cap in ms from orchestrator.json `toolTimeoutMs`.
 	 *  Falls back to 30 minutes. */
 	getToolTimeoutMs?: () => number;
+	/** Guards that pause the child instead of hard-killing it, from
+	 *  orchestrator.json `pauseOnGuards`. */
+	getPauseOnGuards?: () => string[];
+	/** How long a paused child is held before the expiry kill fires (ms), from
+	 *  orchestrator.json `pauseExpiryMs`. Falls back to 15 minutes. */
+	getPauseExpiryMs?: () => number;
 	/** Shared parent-session admission limits, read on dispatch/slot release. */
 	getMaxConcurrency?: () => number;
 	getMaxQueuedRuns?: () => number;
@@ -3571,6 +3581,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					details: details("single"),
 				};
 			}
+			if (params?.action === "resume") return error("resume is not implemented yet; pause-then-ask lands in a later block.");
 			if (params?.action === "cancel" || params?.action === "retry-delivery") {
 				if (!Number.isSafeInteger(params.runId) || params.runId < 1) return error(`${params.action} requires {action: "${params.action}", runId: <number>}. Use {action: "status"} to list runs.`);
 				const out = params.action === "cancel" ? watcher.cancel(params.runId) : watcher.retryDelivery(params.runId);
