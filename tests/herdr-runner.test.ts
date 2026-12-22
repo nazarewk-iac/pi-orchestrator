@@ -341,8 +341,20 @@ test("herdr kills a long-open tool with tool-timeout", async (t) => {
 	const result = await runSingleAgentHerdr(h.options);
 	assert.equal(result.completedNormally, false);
 	assert.equal(result.stopReason, "tool-timeout");
-	assert.match(result.errorMessage ?? "", /Tool timeout: tool bash open for/);
+	assert.match(result.errorMessage ?? "", /Tool timeout: tool bash produced no output for/);
 	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
+test("herdr open tool producing output is not killed", async (t) => {
+	const h = herdrHarness(
+		t,
+		"progress-tool-producing",
+		{ stallTimeoutMs: 30, toolTimeoutMs: 200 },
+		{ HERDR_STUB_TOOL_OUTPUT_OFFSET_MS: "0" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
 });
 
 test("herdr steers once then kills on repetition-loop", async (t) => {

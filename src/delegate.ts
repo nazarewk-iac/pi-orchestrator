@@ -132,7 +132,7 @@ const DEFAULT_STALL_TIMEOUT_MS = 600_000;
 /** Hard wall-clock cap default: orchestrator.json `maxDurationMs`
  *  (via deps.getMaxDurationMs) overrides this. */
 const DEFAULT_MAX_DURATION_MS = 3_600_000;
-/** Single-tool open-time cap default: orchestrator.json `toolTimeoutMs`
+/** Single-tool no-output cap default: orchestrator.json `toolTimeoutMs`
  *  (via deps.getToolTimeoutMs) overrides this. */
 const DEFAULT_TOOL_TIMEOUT_MS = 1_800_000;
 /** How often the stall watchdog checks for silence. */
@@ -1208,6 +1208,7 @@ function readProgressFile(progressFile: string | undefined): {
 	turns?: number;
 	currentTool?: string | null;
 	currentToolStartedAt?: number | null;
+	lastToolOutputAt?: number | null;
 	lastEventAt?: number;
 	repeatCount?: number;
 } | null {
@@ -1491,8 +1492,22 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				}
 				killChild();
 			};
-			// Watchdog: lifespan cap, single-tool cap, stall, then the
-			// progress-file repetition guard. First match wins.
+			// Repetition guard: steer once at 3 consecutive identical tool
+			// calls, hard-kill at 5. Shared by the watchdog tick and processLine.
+			const applyRepeatGuard = (repeatCount: number, turns: number) => {
+				if (repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
+					repeatWarned = true;
+					sendRpc(proc, {
+						type: "steer",
+						message: "You already ran this exact call 3 times. Change approach or deliver your final answer now.",
+					});
+				}
+				if (repeatCount >= REPEAT_KILL_COUNT) {
+					killRepetition(repeatCount, turns);
+				}
+			};
+			// Watchdog: lifespan cap, single-tool no-output cap, stall, then
+			// the progress-file repetition guard. First match wins.
 			const checkWatchdog = () => {
 				if (!watchdogActive || settled || wasAborted) return;
 				const now = Date.now();
@@ -1509,11 +1524,12 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					killChild();
 					return;
 				}
-				if (currentTool && now - currentToolStartedAt > effectiveToolTimeoutMs) {
+				if (currentTool && now - Math.max(currentToolStartedAt, lastEventAt) > effectiveToolTimeoutMs) {
 					stopStallWatchdog();
+					const silentFor = Math.round((now - Math.max(currentToolStartedAt, lastEventAt)) / 1000);
 					currentResult.stopReason = "tool-timeout";
 					currentResult.errorMessage =
-						`Tool timeout: tool ${currentTool} open for ${Math.round((now - currentToolStartedAt) / 1000)}s ` +
+						`Tool timeout: tool ${currentTool} produced no output for ${silentFor}s ` +
 						`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
 					currentResult.completedNormally = false;
 					killChild();
@@ -1530,8 +1546,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					return;
 				}
 				const snapshot = readProgressFile(progressFile);
-				if (snapshot && typeof snapshot.repeatCount === "number" && snapshot.repeatCount >= REPEAT_KILL_COUNT) {
-					killRepetition(snapshot.repeatCount, currentResult.usage.turns || snapshot.turns || 0);
+				if (snapshot && typeof snapshot.repeatCount === "number") {
+					applyRepeatGuard(snapshot.repeatCount, currentResult.usage.turns || snapshot.turns || 0);
 				}
 			};
 			// Interval body references killChild, so the timer starts inside
@@ -1573,6 +1589,10 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
 					openTools.delete(toolCallId);
 					publishCurrentTool();
+					const snapshot = readProgressFile(progressFile);
+					if (snapshot && typeof snapshot.repeatCount === "number") {
+						applyRepeatGuard(snapshot.repeatCount, currentResult.usage.turns || snapshot.turns || 0);
+					}
 				}
 
 				// Command responses (rpc.md): the prompt was rejected before
@@ -1630,7 +1650,13 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 						) {
 							currentResult.stopReason = msg.stopReason;
 						}
-						if (msg.errorMessage) currentResult.errorMessage = msg.errorMessage;
+						if (
+							msg.errorMessage &&
+							!(currentResult.stopReason && KILLER_STOP_REASONS.has(currentResult.stopReason)) &&
+							!killing
+						) {
+							currentResult.errorMessage = msg.errorMessage;
+						}
 					}
 					emitUpdate();
 				}
@@ -1646,16 +1672,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					// consecutive-identical-tool-call count.
 					const snapshot = readProgressFile(progressFile);
 					const repeatCount = typeof snapshot?.repeatCount === "number" ? snapshot.repeatCount : 0;
-					if (repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
-						repeatWarned = true;
-						sendRpc(proc, {
-							type: "steer",
-							message: "You already ran this exact call 3 times. Change approach or deliver your final answer now.",
-						});
-					}
-					if (repeatCount >= REPEAT_KILL_COUNT) {
-						killRepetition(repeatCount, currentResult.usage.turns);
-					}
+					applyRepeatGuard(repeatCount, currentResult.usage.turns);
 
 					// Two-stage turn budget (ADR-0006): soft grace at the
 					// budget (once), hard kill after the grace margin.
@@ -2541,11 +2558,10 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 				finalStatus = "lifespan-exceeded";
 				break;
 			}
-			// (c) Single-tool cap.
+			// (c) Single-tool no-output cap.
 			if (
 				progress?.currentTool &&
-				progress.currentToolStartedAt &&
-				now - progress.currentToolStartedAt > effectiveToolTimeoutMs
+				now - (progress.lastToolOutputAt ?? progress.currentToolStartedAt ?? 0) > effectiveToolTimeoutMs
 			) {
 				finalStatus = "tool-timeout";
 				break;
@@ -2619,14 +2635,14 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		}
 		if (finalStatus === "tool-timeout") {
 			const tool = progressAtExit?.currentTool ?? "unknown";
-			const toolAge = Math.round(
-				(Date.now() - (progressAtExit?.currentToolStartedAt ?? startedAt)) / 1000,
+			const silentFor = Math.round(
+				(Date.now() - (progressAtExit?.lastToolOutputAt ?? progressAtExit?.currentToolStartedAt ?? startedAt)) / 1000,
 			);
 			currentResult.exitCode = 1;
 			currentResult.stopReason = "tool-timeout";
 			currentResult.completedNormally = false;
 			currentResult.errorMessage =
-				`Tool timeout: tool ${tool} open for ${toolAge}s ` +
+				`Tool timeout: tool ${tool} produced no output for ${silentFor}s ` +
 				`(killed after ${progressAtExit?.turns ?? 0} turns). Captured output up to this point is preserved.`;
 			try {
 				const tail = await herdrAgentRead(herdrName, 40);
@@ -2913,7 +2929,7 @@ const agentOverrideProperties = {
 	blockTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool matchers blocked for this dispatch, additive with the global childBlockedTools floor." })),
 	maxTurns: Type.Optional(Type.Integer({ minimum: 1, description: "Turn budget for this dispatch." })),
 	maxDurationMs: Type.Optional(Type.Integer({ minimum: 1, description: "Hard wall-clock cap in milliseconds for this dispatch (overrides the agent's frontmatter and orchestrator.json maxDurationMs)." })),
-	toolTimeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Single-tool open-time cap in milliseconds for this dispatch (overrides the agent's frontmatter and orchestrator.json toolTimeoutMs)." })),
+	toolTimeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Single-tool no-output cap in milliseconds for this dispatch (overrides the agent's frontmatter and orchestrator.json toolTimeoutMs)." })),
 	systemPrompt: Type.Optional(Type.String({ minLength: 1, description: "System prompt for this dispatch, REPLACING the agent's body. Keep the role rules you still need; the fleet name and description are unchanged." })),
 };
 
@@ -3040,7 +3056,7 @@ export interface DelegateDeps {
 	/** Hard wall-clock cap in ms from orchestrator.json `maxDurationMs`.
 	 *  Falls back to 1 hour. */
 	getMaxDurationMs?: () => number;
-	/** Single-tool open-time cap in ms from orchestrator.json `toolTimeoutMs`.
+	/** Single-tool no-output cap in ms from orchestrator.json `toolTimeoutMs`.
 	 *  Falls back to 30 minutes. */
 	getToolTimeoutMs?: () => number;
 	/** Shared parent-session admission limits, read on dispatch/slot release. */

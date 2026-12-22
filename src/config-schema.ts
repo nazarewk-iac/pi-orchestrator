@@ -113,7 +113,7 @@ const configDefinition = Type.Object({
 		default: 3_600_000,
 	}),
 	toolTimeoutMs: Type.Number({
-		description: "Max time a single tool call may stay open (ms). Silence while a tool is open is not a stall; an open tool past this fires stopReason tool-timeout.",
+		description: "Max time an open tool call may produce NO output (ms). An open tool that keeps printing survives; an open tool silent for this long fires stopReason tool-timeout.",
 		exclusiveMinimum: 0,
 		default: 1_800_000,
 	}),

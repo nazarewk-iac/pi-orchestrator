@@ -90,6 +90,21 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 			emit({ type: "tool_execution_start", toolName: "bash" });
 			return;
 		}
+		if (scenario === "tool-producing-output") {
+			writeProgress({ turns: 1, currentTool: "bash", currentToolStartedAt: Date.now(), lastEventAt: Date.now() });
+			emit({ type: "tool_execution_start", toolCallId: "t-long", toolName: "bash" });
+			let n = 0;
+			const timer = setInterval(() => {
+				emit({ type: "tool_execution_update", toolCallId: "t-long", partialResult: { content: [{ type: "text", text: `line ${++n}` }] } });
+			}, 25);
+			setTimeout(() => {
+				clearInterval(timer);
+				emit({ type: "tool_execution_end", toolCallId: "t-long", toolName: "bash" });
+				writeProgress({ turns: 1, currentTool: null, currentToolStartedAt: null, lastEventAt: Date.now() });
+				emit({ type: "agent_settled" });
+			}, 350);
+			return;
+		}
 		if (scenario === "tool-open-then-done") {
 			writeProgress({ turns: 1, currentTool: "bash", currentToolStartedAt: Date.now(), lastEventAt: Date.now() });
 			emit({ type: "tool_execution_start", toolName: "bash" });

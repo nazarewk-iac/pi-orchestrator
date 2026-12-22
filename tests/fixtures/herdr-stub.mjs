@@ -201,6 +201,24 @@ if (group === "agent" && command === "wait") {
 				lastEventAt: Date.now() - 10_000,
 			});
 			failTimeout();
+		} else if (scenario === "progress-tool-producing") {
+			if (n >= 2) {
+				writeProgress(state, { turns: 2, currentTool: null, currentToolStartedAt: null, lastToolOutputAt: null, lastEventAt: Date.now() });
+				writeResult(state, "worker done after tool output");
+				state.status = "idle";
+				writeState(state);
+				emit({ type: "agent_info", agent: agentInfo(state) });
+				process.exit(0);
+			}
+			const outputOffset = Number(process.env.HERDR_STUB_TOOL_OUTPUT_OFFSET_MS || 0);
+			writeProgress(state, {
+				turns: 1,
+				currentTool: "bash",
+				currentToolStartedAt: Date.now() - 60_000,
+				lastToolOutputAt: Date.now() - outputOffset,
+				lastEventAt: Date.now() - 10_000,
+			});
+			failTimeout();
 		} else if (scenario === "progress-repeat") {
 			writeProgress(state, { turns: 2, repeatCount: n >= 2 ? 5 : 3, lastEventAt: Date.now() });
 			failTimeout();

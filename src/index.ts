@@ -314,6 +314,7 @@ export type ChildProgress = {
 	toolTurns: number;
 	currentTool: string | null;
 	currentToolStartedAt: number | null;
+	lastToolOutputAt: number | null;
 	lastEventAt: number;
 	repeatCount: number;
 	updatedAt: number;
@@ -346,6 +347,7 @@ export function installChildProgressWriter(pi: any): void {
 		toolTurns: 0,
 		currentTool: null,
 		currentToolStartedAt: null,
+		lastToolOutputAt: null,
 		lastEventAt: Date.now(),
 		repeatCount: 0,
 		updatedAt: Date.now(),
@@ -383,6 +385,7 @@ export function installChildProgressWriter(pi: any): void {
 		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
 		openTools.set(toolCallId, { name: toolName, startedAt: Date.now() });
 		publishCurrentTool();
+		progress.lastToolOutputAt = Date.now();
 		const signature = `${toolName}\u0000${canonicalJson(event?.args ?? null)}`;
 		if (signature === lastSignature) {
 			progress.repeatCount++;
@@ -392,10 +395,16 @@ export function installChildProgressWriter(pi: any): void {
 		}
 		write();
 	});
+	pi.on("tool_execution_update", async (_event: any) => {
+		progress.lastToolOutputAt = Date.now();
+		progress.lastEventAt = Date.now();
+		write();
+	});
 	pi.on("tool_execution_end", async (event: any) => {
 		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
 		openTools.delete(toolCallId);
 		publishCurrentTool();
+		progress.lastToolOutputAt = null;
 		progress.lastEventAt = Date.now();
 		write();
 	});

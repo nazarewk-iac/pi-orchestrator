@@ -277,7 +277,7 @@ A per-agent frontmatter `maxTurns` overrides this config default; invalid runtim
 
 `maxDurationMs` (default `3600000`, one hour) is a hard wall-clock lifespan cap: a run that reaches it is terminated and reported as failed with a `lifespan-exceeded` reason, preserving output produced so far.
 
-`toolTimeoutMs` (default `1800000`, thirty minutes) bounds a single open tool call: a tool call left open longer than this is terminated and reported as failed with a `tool-timeout` reason, preserving output produced so far.
+`toolTimeoutMs` (default `1800000`, thirty minutes) bounds how long a single open tool call may produce no output: an open tool that keeps printing survives, and an open tool silent for this long is terminated and reported as failed with a `tool-timeout` reason, preserving output produced so far. For a genuinely silent long build, pass `toolTimeoutMs` (and `maxDurationMs`) per dispatch: the override is a schema property, spread into `tasks[]` and `chain[]` items, e.g. `toolTimeoutMs: 7500000` for a 2-hour build.
 
 `stallTimeoutMs` (default `600000`, ten minutes) controls the wall-clock stall watchdog. A stall means no progress while no tool call is open: while a tool call is open the run is bounded by `toolTimeoutMs` instead, so long tool work never counts as a stall. A child that makes no progress while no tool call is open for this long is hard-killed and reported as failed with a `stall-timeout` reason, preserving output produced so far. For the RPC backend any line a child writes to stdout counts as progress; the Herdr backend reads the child's progress file, and a child with no progress file still stalls out on silence. There is no disable switch: to effectively disable a limit, set a huge value.
 
