@@ -2153,7 +2153,10 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		agents,
 		agentName,
 		task,
+		maxTurns,
 		stallTimeoutMs,
+		maxDurationMs,
+		toolTimeoutMs,
 		blockedTools,
 		extensions,
 		parentPrompt,
@@ -2171,6 +2174,8 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		registerSteer,
 		onSession,
 	} = opts;
+	const effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+	const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 	const agent = opts.agentConfig ?? agents.find((a) => a.name === agentName);
 	if (!agent) {
 		const available = agents.map((a) => `"${a.name}"`).join(", ") || "none";
@@ -2294,10 +2299,12 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 
 		runDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-orchestrator-herdr-"));
 		const resultFile = path.join(runDir, "result.json");
+		const progressFile = path.join(runDir, "progress.json");
 		const paneEnv: Record<string, string> = {
 			PI_ORCHESTRATOR_CHILD: "1",
 			PI_ORCHESTRATOR_BLOCKED_TOOLS: blockedTools.join(","),
 			PI_ORCHESTRATOR_RESULT_FILE: resultFile,
+			PI_ORCHESTRATOR_PROGRESS_FILE: progressFile,
 			PI_ORCHESTRATOR_AGENT: agent.name,
 		};
 		if (opts.runId !== undefined) paneEnv.PI_ORCHESTRATOR_RUN_ID = String(opts.runId);
@@ -2427,6 +2434,9 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		let finalStatus = "";
 		let lastRevision = "";
 		let lastActivity = Date.now();
+		let budgetWarned = false;
+		let repeatWarned = false;
+		let lastProgress: ReturnType<typeof readProgressFile> = null;
 		while (true) {
 			if (signal?.aborted) {
 				await closePane();
@@ -2450,6 +2460,8 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			} catch (error) {
 				const err = error as HerdrCommandError;
 				if (err?.code === "timeout") {
+					const progress = readProgressFile(progressFile);
+					lastProgress = progress;
 					let info: any;
 					try {
 						info = await herdrAgentGet(herdrName);
@@ -2462,10 +2474,18 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 							lastRevision = revision;
 							lastActivity = Date.now();
 						}
-						// A working agent is running a turn, including a long tool call
-						// whose pane revision does not change. Only a non-working agent
-						// that stops settling is stalled.
-						if (info.agent_status === "working") {
+						// Progress-based liveness: when the child writes its
+						// progress file, only real events refresh lastActivity
+						// and an open tool is "in flight", not a stall. Without
+						// a progress file, a working agent counts as active.
+						if (progress) {
+							if (
+								typeof progress.lastEventAt === "number" &&
+								progress.lastEventAt > lastActivity
+							) {
+								lastActivity = progress.lastEventAt;
+							}
+						} else if (info.agent_status === "working") {
 							lastActivity = Date.now();
 						}
 						if (info.agent_status === "blocked") {
@@ -2477,9 +2497,48 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 							break;
 						}
 					}
-					if (Date.now() - lastActivity > stallTimeoutMs) {
-						finalStatus = "timeout";
+					const now = Date.now();
+					// (a) Two-stage turn budget: soft grace steer once at the
+					// budget, hard kill after the grace margin.
+					if (progress && typeof progress.turns === "number") {
+						if (progress.turns === maxTurns && !budgetWarned) {
+							budgetWarned = true;
+							steer("You are near your turn budget. Wrap up now and deliver your final answer.");
+						}
+						if (progress.turns >= maxTurns + TURN_BUDGET_GRACE) {
+							finalStatus = "turn-budget-exhausted";
+							break;
+						}
+					}
+					// (b) Lifespan cap.
+					if (now - startedAt > effectiveMaxDurationMs) {
+						finalStatus = "lifespan-exceeded";
 						break;
+					}
+					// (c) Single-tool cap.
+					if (
+						progress?.currentTool &&
+						progress.currentToolStartedAt &&
+						now - progress.currentToolStartedAt > effectiveToolTimeoutMs
+					) {
+						finalStatus = "tool-timeout";
+						break;
+					}
+					// (d) Stall: only when no tool is in flight.
+					if (!progress?.currentTool && now - lastActivity > stallTimeoutMs) {
+						finalStatus = progress ? "stall-timeout" : "timeout";
+						break;
+					}
+					// (e) Repetition guard: one-time steer at 3, kill at 5.
+					if (progress && typeof progress.repeatCount === "number") {
+						if (progress.repeatCount === REPEAT_STEER_COUNT && !repeatWarned) {
+							repeatWarned = true;
+							steer("You already ran this exact call 3 times. Change approach or deliver your final answer now.");
+						}
+						if (progress.repeatCount >= REPEAT_KILL_COUNT) {
+							finalStatus = "repetition-loop";
+							break;
+						}
 					}
 					await sleep(Math.min(100, Math.max(10, Math.floor(stallTimeoutMs / 4))));
 					continue;
@@ -2502,6 +2561,71 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			currentResult.exitCode = 1;
 			currentResult.stopReason = "error";
 			currentResult.completedNormally = false;
+			await closePane();
+			return currentResult;
+		}
+		const progressAtExit = lastProgress ?? readProgressFile(progressFile);
+		if (finalStatus === "turn-budget-exhausted") {
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "turn-budget-exhausted";
+			currentResult.completedNormally = false;
+			currentResult.errorMessage =
+				`Turn budget exhausted: hard-killed at turn ${progressAtExit?.turns ?? 0} ` +
+				`(soft grace steered at turn ${maxTurns}, hard limit ${maxTurns + TURN_BUDGET_GRACE}). ` +
+				`Captured output up to this point is preserved.`;
+			await closePane();
+			return currentResult;
+		}
+		if (finalStatus === "lifespan-exceeded") {
+			let message = `Lifespan exceeded: hard-killed after ${Math.round((Date.now() - startedAt) / 1000)}s`;
+			if (progressAtExit?.currentTool) {
+				message += ` (open tool ${progressAtExit.currentTool} for ${Math.round((Date.now() - (progressAtExit.currentToolStartedAt ?? startedAt)) / 1000)}s)`;
+			}
+			message += ". Captured output up to this point is preserved.";
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "lifespan-exceeded";
+			currentResult.completedNormally = false;
+			currentResult.errorMessage = message;
+			await closePane();
+			return currentResult;
+		}
+		if (finalStatus === "tool-timeout") {
+			const tool = progressAtExit?.currentTool ?? "unknown";
+			const toolAge = Math.round(
+				(Date.now() - (progressAtExit?.currentToolStartedAt ?? startedAt)) / 1000,
+			);
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "tool-timeout";
+			currentResult.completedNormally = false;
+			currentResult.errorMessage =
+				`Tool timeout: tool ${tool} open for ${toolAge}s ` +
+				`(killed after ${progressAtExit?.turns ?? 0} turns). Captured output up to this point is preserved.`;
+			await closePane();
+			return currentResult;
+		}
+		if (finalStatus === "repetition-loop") {
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "repetition-loop";
+			currentResult.completedNormally = false;
+			currentResult.errorMessage =
+				`Repetition loop: killed after ${progressAtExit?.repeatCount ?? 0} identical tool calls ` +
+				`(turn ${progressAtExit?.turns ?? 0}). Captured output up to this point is preserved.`;
+			await closePane();
+			return currentResult;
+		}
+		if (finalStatus === "stall-timeout") {
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "stall-timeout";
+			currentResult.completedNormally = false;
+			currentResult.errorMessage =
+				`Stall timeout: no progress for ${Math.round(stallTimeoutMs / 1000)}s ` +
+				`(killed after ${progressAtExit?.turns ?? 0} turns). Captured output up to this point is preserved.`;
+			try {
+				const tail = await herdrAgentRead(herdrName, 40);
+				if (tail.trim()) currentResult.stderr = tail.trim();
+			} catch {
+				/* diagnostic only */
+			}
 			await closePane();
 			return currentResult;
 		}
