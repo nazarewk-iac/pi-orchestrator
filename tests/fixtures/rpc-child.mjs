@@ -100,6 +100,16 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 			}, 250);
 			return;
 		}
+		if (scenario === "tool-interleaved") {
+			// Parallel tool mode: both siblings start up front, the short one
+			// ends first, the long one stays open until the parent kills it.
+			emit({ type: "tool_execution_start", toolCallId: "long-a", toolName: "bash" });
+			emit({ type: "tool_execution_start", toolCallId: "short-b", toolName: "read" });
+			setTimeout(() => {
+				emit({ type: "tool_execution_end", toolCallId: "short-b", toolName: "read" });
+			}, 50);
+			return;
+		}
 		if (scenario === "repeat-steer" || scenario === "repeat-kill") {
 			writeProgress({ turns: 1, repeatCount: scenario === "repeat-kill" ? 5 : 3, lastEventAt: Date.now() });
 			turn();

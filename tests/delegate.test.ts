@@ -2097,6 +2097,14 @@ test("RPC kills a long-open tool with tool-timeout", { timeout: 5000 }, async (t
 	assert.match(result.errorMessage ?? "", /Tool timeout: tool bash/);
 });
 
+test("RPC parallel tools keep the oldest open tool for stall and tool caps", { timeout: 5000 }, async (t) => {
+	const h = rpcProgressHarness(t, "tool-interleaved", { toolTimeoutMs: 600, stallTimeoutMs: 120, maxDurationMs: 5000 });
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "tool-timeout", JSON.stringify(result));
+	assert.match(result.errorMessage ?? "", /Tool timeout: tool bash/);
+});
+
 test("RPC stall-timeout only when no tool is open", { timeout: 5000 }, async (t) => {
 	const open = rpcProgressHarness(t, "tool-open-then-done", { stallTimeoutMs: 80, toolTimeoutMs: 5000, maxDurationMs: 5000 });
 	const ok = await runSingleAgent(open.options as any);

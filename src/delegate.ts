@@ -1407,6 +1407,17 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		const startedAt = Date.now();
 		let currentTool: string | null = null;
 		let currentToolStartedAt = 0;
+		// Parallel tool calls start all siblings up front and end them in
+		// completion order; track each by toolCallId and derive the oldest.
+		const openTools = new Map<string, { name: string; startedAt: number }>();
+		const publishCurrentTool = () => {
+			let oldest: { name: string; startedAt: number } | null = null;
+			for (const entry of openTools.values()) {
+				if (!oldest || entry.startedAt < oldest.startedAt) oldest = entry;
+			}
+			currentTool = oldest ? oldest.name : null;
+			currentToolStartedAt = oldest ? oldest.startedAt : 0;
+		};
 		const effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
 		const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 		let stallTimer: NodeJS.Timeout | undefined;
@@ -1552,11 +1563,16 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 
 				// Tool tracking for the single-tool timeout.
 				if (event.type === "tool_execution_start") {
-					currentTool = typeof event.toolName === "string" ? event.toolName : null;
-					currentToolStartedAt = Date.now();
+					const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+					openTools.set(toolCallId, {
+						name: typeof event.toolName === "string" ? event.toolName : "",
+						startedAt: Date.now(),
+					});
+					publishCurrentTool();
 				} else if (event.type === "tool_execution_end") {
-					currentTool = null;
-					currentToolStartedAt = 0;
+					const toolCallId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+					openTools.delete(toolCallId);
+					publishCurrentTool();
 				}
 
 				// Command responses (rpc.md): the prompt was rejected before
@@ -1630,7 +1646,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					// consecutive-identical-tool-call count.
 					const snapshot = readProgressFile(progressFile);
 					const repeatCount = typeof snapshot?.repeatCount === "number" ? snapshot.repeatCount : 0;
-					if (repeatCount === REPEAT_STEER_COUNT && !repeatWarned) {
+					if (repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
 						repeatWarned = true;
 						sendRpc(proc, {
 							type: "steer",
@@ -1643,7 +1659,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 
 					// Two-stage turn budget (ADR-0006): soft grace at the
 					// budget (once), hard kill after the grace margin.
-					if (currentResult.usage.turns === maxTurns && !budgetWarned) {
+					if (currentResult.usage.turns === maxTurns && !budgetWarned && !killing) {
 						budgetWarned = true;
 						// Tolerate rejection (e.g. agent not streaming anymore).
 						sendRpc(proc, {
@@ -2341,6 +2357,8 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			return abortResult();
 		}
 
+		const startedAt = Date.now();
+		let lastActivity = startedAt;
 		const startTimeout = Math.min(60_000, Math.max(10_000, stallTimeoutMs));
 		let startedAgent: any;
 		try {
@@ -2393,7 +2411,6 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 
 		const readResult = () => parseHerdrResultFile(resultFile);
 		const startGrace = Math.min(30_000, Math.max(1_000, stallTimeoutMs));
-		const startedAt = Date.now();
 		let sawActivity = false;
 		while (!sawActivity) {
 			if (signal?.aborted) {
@@ -2433,7 +2450,6 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 
 		let finalStatus = "";
 		let lastRevision = "";
-		let lastActivity = Date.now();
 		let budgetWarned = false;
 		let repeatWarned = false;
 		let lastProgress: ReturnType<typeof readProgressFile> = null;
@@ -2446,6 +2462,7 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 				finalStatus = "done";
 				break;
 			}
+			let waitTimedOut = false;
 			try {
 				const info = await herdrAgentWait(herdrName, Math.min(15_000, Math.max(100, stallTimeoutMs)));
 				const status = info?.agent_status;
@@ -2460,92 +2477,97 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			} catch (error) {
 				const err = error as HerdrCommandError;
 				if (err?.code === "timeout") {
-					const progress = readProgressFile(progressFile);
-					lastProgress = progress;
-					let info: any;
-					try {
-						info = await herdrAgentGet(herdrName);
-					} catch {
-						info = null;
-					}
-					if (info) {
-						const revision = info.revision !== undefined ? String(info.revision) : "";
-						if (revision && revision !== lastRevision) {
-							lastRevision = revision;
-							lastActivity = Date.now();
-						}
-						// Progress-based liveness: when the child writes its
-						// progress file, only real events refresh lastActivity
-						// and an open tool is "in flight", not a stall. Without
-						// a progress file, a working agent counts as active.
-						if (progress) {
-							if (
-								typeof progress.lastEventAt === "number" &&
-								progress.lastEventAt > lastActivity
-							) {
-								lastActivity = progress.lastEventAt;
-							}
-						} else if (info.agent_status === "working") {
-							lastActivity = Date.now();
-						}
-						if (info.agent_status === "blocked") {
-							finalStatus = "blocked";
-							break;
-						}
-						if (info.agent_status === "idle" || info.agent_status === "done") {
-							finalStatus = info.agent_status;
-							break;
-						}
-					}
-					const now = Date.now();
-					// (a) Two-stage turn budget: soft grace steer once at the
-					// budget, hard kill after the grace margin.
-					if (progress && typeof progress.turns === "number") {
-						if (progress.turns === maxTurns && !budgetWarned) {
-							budgetWarned = true;
-							steer("You are near your turn budget. Wrap up now and deliver your final answer.");
-						}
-						if (progress.turns >= maxTurns + TURN_BUDGET_GRACE) {
-							finalStatus = "turn-budget-exhausted";
-							break;
-						}
-					}
-					// (b) Lifespan cap.
-					if (now - startedAt > effectiveMaxDurationMs) {
-						finalStatus = "lifespan-exceeded";
-						break;
-					}
-					// (c) Single-tool cap.
-					if (
-						progress?.currentTool &&
-						progress.currentToolStartedAt &&
-						now - progress.currentToolStartedAt > effectiveToolTimeoutMs
-					) {
-						finalStatus = "tool-timeout";
-						break;
-					}
-					// (d) Stall: only when no tool is in flight.
-					if (!progress?.currentTool && now - lastActivity > stallTimeoutMs) {
-						finalStatus = "stall-timeout";
-						break;
-					}
-					// (e) Repetition guard: one-time steer at 3, kill at 5.
-					if (progress && typeof progress.repeatCount === "number") {
-						if (progress.repeatCount === REPEAT_STEER_COUNT && !repeatWarned) {
-							repeatWarned = true;
-							steer("You already ran this exact call 3 times. Change approach or deliver your final answer now.");
-						}
-						if (progress.repeatCount >= REPEAT_KILL_COUNT) {
-							finalStatus = "repetition-loop";
-							break;
-						}
-					}
-					await sleep(Math.min(100, Math.max(10, Math.floor(stallTimeoutMs / 4))));
-					continue;
+					waitTimedOut = true;
+				} else {
+					finalStatus = "failed";
+					currentResult.errorMessage = `Herdr wait failed: ${err?.message ?? String(error)}`;
+					break;
 				}
-				finalStatus = "failed";
-				currentResult.errorMessage = `Herdr wait failed: ${err?.message ?? String(error)}`;
+			}
+			// Guard checks run on EVERY iteration (timeout or otherwise), not
+			// only when herdrAgentWait times out.
+			const progress = readProgressFile(progressFile);
+			lastProgress = progress;
+			let info: any;
+			try {
+				info = await herdrAgentGet(herdrName);
+			} catch {
+				info = null;
+			}
+			if (info) {
+				const revision = info.revision !== undefined ? String(info.revision) : "";
+				if (revision && revision !== lastRevision) {
+					lastRevision = revision;
+					lastActivity = Date.now();
+				}
+				// Progress-based liveness: when the child writes its
+				// progress file, only real events refresh lastActivity
+				// and an open tool is "in flight", not a stall. Without
+				// a progress file, a working agent counts as active.
+				if (progress) {
+					if (
+						typeof progress.lastEventAt === "number" &&
+						progress.lastEventAt > lastActivity
+					) {
+						lastActivity = progress.lastEventAt;
+					}
+				} else if (info.agent_status === "working") {
+					lastActivity = Date.now();
+				}
+				if (info.agent_status === "blocked") {
+					finalStatus = "blocked";
+					break;
+				}
+				if (info.agent_status === "idle" || info.agent_status === "done") {
+					finalStatus = info.agent_status;
+					break;
+				}
+			}
+			const now = Date.now();
+			// (a) Two-stage turn budget: soft grace steer once at the
+			// budget, hard kill after the grace margin.
+			if (progress && typeof progress.turns === "number") {
+				if (progress.turns >= maxTurns && !budgetWarned) {
+					budgetWarned = true;
+					steer("You are near your turn budget. Wrap up now and deliver your final answer.");
+				}
+				if (progress.turns >= maxTurns + TURN_BUDGET_GRACE) {
+					finalStatus = "turn-budget-exhausted";
+					break;
+				}
+			}
+			// (b) Lifespan cap.
+			if (now - startedAt > effectiveMaxDurationMs) {
+				finalStatus = "lifespan-exceeded";
 				break;
+			}
+			// (c) Single-tool cap.
+			if (
+				progress?.currentTool &&
+				progress.currentToolStartedAt &&
+				now - progress.currentToolStartedAt > effectiveToolTimeoutMs
+			) {
+				finalStatus = "tool-timeout";
+				break;
+			}
+			// (d) Stall: only when no tool is in flight.
+			if (!progress?.currentTool && now - lastActivity > stallTimeoutMs) {
+				finalStatus = "stall-timeout";
+				break;
+			}
+			// (e) Repetition guard: one-time steer at 3, kill at 5.
+			if (progress && typeof progress.repeatCount === "number") {
+				if (progress.repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
+					repeatWarned = true;
+					steer("You already ran this exact call 3 times. Change approach or deliver your final answer now.");
+				}
+				if (progress.repeatCount >= REPEAT_KILL_COUNT) {
+					finalStatus = "repetition-loop";
+					break;
+				}
+			}
+			if (waitTimedOut) {
+				await sleep(Math.min(100, Math.max(10, Math.floor(stallTimeoutMs / 4))));
 			}
 		}
 
@@ -2586,6 +2608,12 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			currentResult.stopReason = "lifespan-exceeded";
 			currentResult.completedNormally = false;
 			currentResult.errorMessage = message;
+			try {
+				const tail = await herdrAgentRead(herdrName, 40);
+				if (tail.trim()) currentResult.stderr = tail.trim();
+			} catch {
+				/* diagnostic only */
+			}
 			await closePane();
 			return currentResult;
 		}
@@ -2600,6 +2628,12 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			currentResult.errorMessage =
 				`Tool timeout: tool ${tool} open for ${toolAge}s ` +
 				`(killed after ${progressAtExit?.turns ?? 0} turns). Captured output up to this point is preserved.`;
+			try {
+				const tail = await herdrAgentRead(herdrName, 40);
+				if (tail.trim()) currentResult.stderr = tail.trim();
+			} catch {
+				/* diagnostic only */
+			}
 			await closePane();
 			return currentResult;
 		}
@@ -2610,6 +2644,12 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			currentResult.errorMessage =
 				`Repetition loop: killed after ${progressAtExit?.repeatCount ?? 0} identical tool calls ` +
 				`(turn ${progressAtExit?.turns ?? 0}). Captured output up to this point is preserved.`;
+			try {
+				const tail = await herdrAgentRead(herdrName, 40);
+				if (tail.trim()) currentResult.stderr = tail.trim();
+			} catch {
+				/* diagnostic only */
+			}
 			await closePane();
 			return currentResult;
 		}

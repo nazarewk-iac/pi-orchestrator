@@ -325,6 +325,7 @@ function canonicalJson(value: unknown): string {
 	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
 	const obj = value as Record<string, unknown>;
 	return `{${Object.keys(obj)
+		.filter((key) => obj[key] !== undefined)
 		.sort()
 		.map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key])}`)
 		.join(",")}}`;
@@ -361,14 +362,27 @@ export function installChildProgressWriter(pi: any): void {
 		}
 	};
 	let lastSignature: string | null = null;
+	// Pi's parallel tool mode starts every sibling up front and ends them in
+	// completion order, so a single scalar would be clobbered by a fast
+	// sibling. Track every open tool by toolCallId and publish the oldest.
+	const openTools = new Map<string, { name: string; startedAt: number }>();
+	const publishCurrentTool = () => {
+		let oldest: { name: string; startedAt: number } | null = null;
+		for (const entry of openTools.values()) {
+			if (!oldest || entry.startedAt < oldest.startedAt) oldest = entry;
+		}
+		progress.currentTool = oldest ? oldest.name : null;
+		progress.currentToolStartedAt = oldest ? oldest.startedAt : null;
+	};
 	pi.on("message_end", async () => {
 		progress.lastEventAt = Date.now();
 		write();
 	});
 	pi.on("tool_execution_start", async (event: any) => {
 		const toolName = typeof event?.toolName === "string" ? event.toolName : "";
-		progress.currentTool = toolName;
-		progress.currentToolStartedAt = Date.now();
+		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
+		openTools.set(toolCallId, { name: toolName, startedAt: Date.now() });
+		publishCurrentTool();
 		const signature = `${toolName}\u0000${canonicalJson(event?.args ?? null)}`;
 		if (signature === lastSignature) {
 			progress.repeatCount++;
@@ -378,9 +392,10 @@ export function installChildProgressWriter(pi: any): void {
 		}
 		write();
 	});
-	pi.on("tool_execution_end", async () => {
-		progress.currentTool = null;
-		progress.currentToolStartedAt = null;
+	pi.on("tool_execution_end", async (event: any) => {
+		const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
+		openTools.delete(toolCallId);
+		publishCurrentTool();
 		progress.lastEventAt = Date.now();
 		write();
 	});
