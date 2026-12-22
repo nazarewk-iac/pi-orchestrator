@@ -1553,6 +1553,157 @@ test("cancel with unknown run id errors informatively; missing runId errors info
 	assert.match(missing.content[0].text, /runId/i);
 });
 
+// ── Pause-then-ask-the-parent (BLOCK B) ────────────────────────────────────
+
+test("async pause: pause notice is delivered with details.paused and the resume action continues the run", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	let pausePromise: Promise<any> | undefined;
+	const h = dispatchHarness(null, {
+		getPauseOnGuards: () => ["repetition-loop", "turn-budget-exhausted"],
+		runAgent: (call: any) => {
+			call.registerKill?.(() => finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" })));
+			return new Promise<SingleResult>((resolve) => {
+				finishRun = resolve;
+				pausePromise = call.pause({ guard: "repetition-loop", turns: 6, elapsedMs: 1500 }).then((outcome: any) => {
+					finishRun(singleResult({
+						completedNormally: true, exitCode: 0, stopReason: "stop",
+						messages: [{ role: "assistant", content: [{ type: "text", text: "finished after resume" }] }] as any,
+					}));
+					return outcome;
+				});
+			});
+		},
+	});
+	const accepted = await h.execute({ agent: "scout", task: "pause then resume" });
+	const runId = accepted.details.accepted[0].runId;
+	assert.equal(h.sendCalls.length, 1, "pause notice is delivered while the run is paused");
+	const notice = h.sendCalls[0].msg;
+	assert.deepEqual(notice.details.paused, { guard: "repetition-loop", turns: 6, elapsedMs: 1500, runId });
+	assert.match(notice.content[0].text, /paused/i);
+	assert.match(notice.content[0].text, /resume/i);
+	assert.match(notice.content[0].text, /cancel/i);
+	assert.equal(h.sendCalls[0].opts.triggerTurn, true);
+
+	const resumed = await h.execute({ action: "resume", runId, extraTurns: 4, extraMs: 5000 });
+	assert.match(resumed.content[0].text, /Resumed run/);
+	assert.match(resumed.content[0].text, /\+4 turns/);
+	assert.match(resumed.content[0].text, /\+5000ms/);
+	const outcome = await pausePromise!;
+	assert.deepEqual(outcome, { extraTurns: 4, extraMs: 5000 });
+	await flushD();
+	assert.equal(h.sendCalls.length, 2, "final result is delivered after resume");
+	assert.match(h.sendCalls[1].msg.content[0].text, /finished after resume/);
+	await h.emit("session_shutdown");
+});
+
+test("blocking pause resolves the delegate call with the paused result; resume delivers the final result", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	const h = dispatchHarness(null, {
+		getPauseOnGuards: () => ["repetition-loop", "turn-budget-exhausted"],
+		runAgent: (call: any) => {
+			call.registerKill?.(() => finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" })));
+			const pending = new Promise<SingleResult>((resolve) => { finishRun = resolve; });
+			call.pause({ guard: "turn-budget-exhausted", turns: 7, elapsedMs: 900 }).then(() => {
+				finishRun(singleResult({
+					completedNormally: true, exitCode: 0, stopReason: "stop",
+					messages: [{ role: "assistant", content: [{ type: "text", text: "blocking finished" }] }] as any,
+				}));
+			});
+			return pending;
+		},
+	});
+	const out = await h.execute({ agent: "scout", task: "blocking pause", async: false });
+	assert.match(out.content[0].text, /paused/i);
+	assert.match(out.content[0].text, /resume/i);
+	assert.equal(out.isError, undefined, "a paused result is returned, not an error");
+	const paused = out.details.paused;
+	assert.equal(paused.guard, "turn-budget-exhausted");
+	assert.equal(paused.turns, 7);
+	assert.equal(paused.elapsedMs, 900);
+	assert.equal(typeof paused.runId, "number");
+	assert.equal(h.sendCalls.length, 0, "blocking pause returns in the tool result, no push");
+	const resumed = await h.execute({ action: "resume", runId: paused.runId, extraTurns: 2 });
+	assert.match(resumed.content[0].text, /Resumed run/);
+	await flushD();
+	assert.equal(h.sendCalls.length, 1, "final result is pushed after the resumed blocking run settles");
+	assert.match(h.sendCalls[0].msg.content[0].text, /blocking finished/);
+	await h.emit("session_shutdown");
+});
+
+test("resume action errors on a run that is not paused", async () => {
+	const h = dispatchHarness();
+	const accepted = await h.execute({ agent: "scout", task: "not paused" });
+	const runId = accepted.details.accepted[0].runId;
+	const out = await h.execute({ action: "resume", runId, extraTurns: 5 });
+	assert.equal(out.isError, true);
+	assert.match(out.content[0].text, /not paused/i);
+	const missing = await h.execute({ action: "resume" });
+	assert.equal(missing.isError, true);
+	assert.match(missing.content[0].text, /runId/i);
+	h.resolveRun();
+	await flushD();
+	await h.emit("session_shutdown");
+});
+
+test("paused run expiry kills the child and delivers paused-expired", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	let pausePromise: Promise<any> | undefined;
+	let killCalls = 0;
+	const h = dispatchHarness(null, {
+		getPauseExpiryMs: () => 20,
+		getPauseOnGuards: () => ["repetition-loop", "turn-budget-exhausted"],
+		runAgent: (call: any) => {
+			call.registerKill?.(() => {
+				killCalls++;
+				finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" }));
+			});
+			return new Promise<SingleResult>((resolve) => {
+				finishRun = resolve;
+				pausePromise = call.pause({ guard: "repetition-loop", turns: 4, elapsedMs: 100 });
+			});
+		},
+	});
+	await h.execute({ agent: "scout", task: "pause expires" });
+	const outcome = await pausePromise!;
+	assert.deepEqual(outcome, { expired: true });
+	await flushD();
+	assert.equal(killCalls, 1, "expiry used the watcher kill path");
+	const expired = h.sendCalls.map((call) => call.msg).find((msg) => msg.details.results?.[0]?.stopReason === "paused-expired");
+	assert.ok(expired, "the paused-expired outcome is delivered");
+	assert.equal(expired.details.results[0].completedNormally, false);
+	await h.emit("session_shutdown");
+});
+
+test("cancel works on a paused run", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	let pausePromise: Promise<any> | undefined;
+	let killCalls = 0;
+	const h = dispatchHarness(null, {
+		getPauseOnGuards: () => ["repetition-loop", "turn-budget-exhausted"],
+		runAgent: (call: any) => {
+			call.registerKill?.(() => {
+				killCalls++;
+				finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" }));
+			});
+			return new Promise<SingleResult>((resolve) => {
+				finishRun = resolve;
+				pausePromise = call.pause({ guard: "repetition-loop", turns: 2, elapsedMs: 50 });
+			});
+		},
+	});
+	const accepted = await h.execute({ agent: "scout", task: "cancel paused" });
+	const runId = accepted.details.accepted[0].runId;
+	const cancelled = await h.execute({ action: "cancel", runId });
+	assert.equal(cancelled.isError, undefined);
+	const outcome = await pausePromise!;
+	assert.deepEqual(outcome, { expired: true });
+	await flushD();
+	assert.equal(killCalls, 1);
+	const delivered = h.sendCalls.at(-1)!.msg;
+	assert.equal(delivered.details.results[0].stopReason, "aborted");
+	await h.emit("session_shutdown");
+});
+
 // ── resolveThinkingLevel (explicit beats inherited; two-tier pinning rule) ─
 
 test("resolveThinkingLevel: explicit thinking beats the parent level and crosses a pinned model", () => {
@@ -2139,4 +2290,77 @@ test("RPC kills at repeatCount 5 with repetition-loop", { timeout: 5000 }, async
 	assert.equal(result.completedNormally, false);
 	assert.equal(result.stopReason, "repetition-loop");
 	assert.match(result.errorMessage ?? "", /Repetition loop/);
+});
+
+function waitForCondition<T>(check: () => T | undefined, timeoutMs = 3000): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	return new Promise((resolve, reject) => {
+		const tick = () => {
+			const value = check();
+			if (value !== undefined) return resolve(value);
+			if (Date.now() > deadline) return reject(new Error("timed out waiting for condition"));
+			setTimeout(tick, 5);
+		};
+		tick();
+	});
+}
+
+test("RPC pauses at repetition-loop instead of killing and resumes with extra turns", { timeout: 5000 }, async (t) => {
+	let pauseReason: any;
+	let resumePause!: (outcome: any) => void;
+	const h = rpcProgressHarness(t, "repeat-pause", {
+		maxTurns: 20,
+		pauseOnGuards: ["repetition-loop"],
+		pause: (reason: any) => {
+			pauseReason = reason;
+			return new Promise((resolve) => { resumePause = resolve; });
+		},
+	});
+	const run = runSingleAgent(h.options as any);
+	const reason = await waitForCondition(() => pauseReason);
+	assert.equal(reason.guard, "repetition-loop");
+	assert.ok(reason.turns >= 1);
+	assert.ok(reason.elapsedMs >= 0);
+	resumePause({ extraTurns: 3 });
+	fs.writeFileSync(path.join(h.directory, "release"), "1");
+	const result = await run;
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+});
+
+test("RPC pauses at turn-budget-exhausted and resumes with extra turns", { timeout: 5000 }, async (t) => {
+	let pauseReason: any;
+	let resumePause!: (outcome: any) => void;
+	const h = rpcProgressHarness(t, "budget-pause", {
+		maxTurns: 2,
+		pauseOnGuards: ["turn-budget-exhausted"],
+		pause: (reason: any) => {
+			pauseReason = reason;
+			return new Promise((resolve) => { resumePause = resolve; });
+		},
+	});
+	const run = runSingleAgent(h.options as any);
+	const reason = await waitForCondition(() => pauseReason);
+	assert.equal(reason.guard, "turn-budget-exhausted");
+	assert.equal(reason.turns, 7, "pause fires at maxTurns + TURN_BUDGET_GRACE");
+	resumePause({ extraTurns: 5 });
+	fs.writeFileSync(path.join(h.directory, "release"), "1");
+	const result = await run;
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+});
+
+test("RPC hard-kills a guard that is not in pauseOnGuards", { timeout: 5000 }, async (t) => {
+	const pauseCalls: any[] = [];
+	const h = rpcProgressHarness(t, "repeat-kill", {
+		pauseOnGuards: ["turn-budget-exhausted"],
+		pause: async (reason: any) => {
+			pauseCalls.push(reason);
+			return {};
+		},
+	});
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "repetition-loop");
+	assert.equal(pauseCalls.length, 0, "pause hook is not called for a guard outside pauseOnGuards");
 });

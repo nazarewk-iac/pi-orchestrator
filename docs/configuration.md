@@ -283,7 +283,11 @@ A per-agent frontmatter `maxTurns` overrides this config default; invalid runtim
 
 The repetition guard steers once after 3 consecutive identical tool calls and hard-kills at 5 with a `repetition-loop` reason.
 
-A failed run's `stopReason` names why it ended. Watchdog and guard reasons: `turn-budget-exhausted`, `lifespan-exceeded`, `tool-timeout`, `stall-timeout`, `repetition-loop`. Other failure reasons: `error`, `aborted`, `blocked`, `no_result`, `timeout`, plus child-reported `length`, `toolUse`, and `deferred`.
+`pauseOnGuards` (default `["repetition-loop", "turn-budget-exhausted"]`) lists the guards that pause a child instead of hard-killing it. At a listed guard the run enters `paused`: its concurrency slot is released, the parent gets a pause notice naming the guard, turn count, and elapsed time, and nothing is killed yet. The parent decides with `delegate({action: "resume", runId, extraTurns?, extraMs?})` (more turns and/or wall-clock milliseconds), `delegate({action: "steer", runId, message})` then `resume`, or `delegate({action: "cancel", runId})`. Removing a guard from the list restores its hard kill. A paused child left unresolved is killed after `pauseExpiryMs` (default `900000`, fifteen minutes) with stop reason `paused-expired`; a child that finishes while paused still delivers its normal result.
+
+`delegate({action: "resume", runId, extraTurns?, extraMs?})` resumes a paused run: `extraTurns` raises the turn-budget threshold and `extraMs` raises the lifespan deadline. It errors on any run that is not paused. In async mode the pause notice is delivered as a message (`triggerTurn: true`); in blocking mode (`async: false`) the delegate call returns the paused result directly so the parent gets a turn, and the final result is pushed after the resume.
+
+A failed run's `stopReason` names why it ended. Watchdog and guard reasons: `turn-budget-exhausted`, `lifespan-exceeded`, `tool-timeout`, `stall-timeout`, `repetition-loop`, `paused-expired`. Other failure reasons: `error`, `aborted`, `blocked`, `no_result`, `timeout`, plus child-reported `length`, `toolUse`, and `deferred`. A paused run's notice has stop reason `paused`.
 
 ## Match custom and local extensions
 

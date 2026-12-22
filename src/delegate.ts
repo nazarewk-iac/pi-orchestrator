@@ -107,7 +107,7 @@ import { Type } from "typebox";
 import type { AgentConfig } from "./agents.ts";
 import { loadConfig, toolMatchesAnyMatcher } from "./config.ts";
 import { THINKING_LEVELS } from "./config-schema.ts";
-import { createRunWatcher, type RunDelivery, type RunHandle, type RunWatcher, type RunWatcherStartInput, type RunningTask } from "./run-lifecycle.ts";
+import { createRunWatcher, type PauseGuard, type PauseInfo, type PauseOutcome, type PauseReason, type RunDelivery, type RunHandle, type RunWatcher, type RunWatcherStartInput, type RunningTask } from "./run-lifecycle.ts";
 import { createSessionStats, type SessionStats } from "./session-stats.ts";
 import { createPeerRouter, parentSteerText } from "./p2p.ts";
 import type { PeekEntry } from "./runs-peek.ts";
@@ -569,6 +569,8 @@ export interface SingleResult {
 	 *  persistence is off or the child died before session setup completed. */
 	sessionFile?: string;
 	sessionId?: string;
+	/** Set on a paused result: the guard that fired and the decision the parent owes. */
+	paused?: PauseInfo;
 }
 
 export interface SubagentDetails {
@@ -583,6 +585,8 @@ export interface SubagentDetails {
 	 *  the acceptance render can show agent + full task instead of the raw
 	 *  truncated instruction text. */
 	accepted?: Array<{ runId: number; agent: string; task: string; state?: string }>;
+	/** Pause notice: guard, turns, elapsed time and run id the parent decides on. */
+	paused?: PauseInfo;
 	/** pi-atelier F6 usage correlation (usage-artifacts.ts): the string Run id
 	 *  Atelier tracks, its artifact directory, its status.json path, and the
 	 *  metadata path Atelier reads. Absent when no artifact could be written. */
@@ -1199,6 +1203,12 @@ export interface RunSingleAgentOptions {
 	/** Called as soon as the child reports its own pi session, so the caller can
 	 *  map a run id to it (/orchestrator-runs). */
 	onSession?: (info: { sessionId?: string; sessionFile?: string }) => void;
+	/** Pause the run at a configured guard instead of hard-killing it. The
+	 *  watcher owns the promise and resolves it with the parent's extension or
+	 *  `{expired: true}` when the expiry timer, cancel or abort ended the pause. */
+	pause?: (reason: PauseReason) => Promise<PauseOutcome>;
+	/** Guards that pause instead of hard-killing (orchestrator.json pauseOnGuards). */
+	pauseOnGuards?: string[];
 	/** Run id from the live-session watcher, used for Herdr pane/agent naming. */
 	runId?: number;
 }
@@ -1250,6 +1260,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		registerKill,
 		registerSteer,
 		onSession,
+		pause,
+		pauseOnGuards,
 	} = opts;
 	const agent = opts.agentConfig ?? agents.find((a) => a.name === agentName);
 
@@ -1401,6 +1413,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		let settled = false;
 		let budgetWarned = false;
 		let repeatWarned = false;
+		let pausing = false;
+		let effectiveMaxTurns = maxTurns;
 
 		// Stall watchdog (ADR-0006): a child stalled mid-turn emits no events,
 		// so the turn budget never fires. Any stdout line resets lastEventAt;
@@ -1421,7 +1435,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			currentTool = oldest ? oldest.name : null;
 			currentToolStartedAt = oldest ? oldest.startedAt : 0;
 		};
-		const effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+		let effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
 		const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 		let stallTimer: NodeJS.Timeout | undefined;
 		const stopStallWatchdog = () => {
@@ -1485,6 +1499,29 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				killChild();
 			};
 
+			const pauseGuards = new Set<string>(pauseOnGuards ?? []);
+			const shouldPause = (guard: PauseGuard) => pauseGuards.has(guard) && typeof pause === "function";
+			const pauseAtGuard = (guard: PauseGuard) => {
+				if (pausing || !pause || settled || wasAborted || killing) return;
+				pausing = true;
+				const reason: PauseReason = {
+					guard,
+					turns: currentResult.usage.turns,
+					elapsedMs: Date.now() - startedAt,
+				};
+				void pause(reason).then((outcome) => {
+					if (settled || wasAborted || killing) return;
+					if (outcome.expired) return;
+					if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
+						effectiveMaxTurns += Math.floor(outcome.extraTurns);
+					}
+					if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
+						effectiveMaxDurationMs += outcome.extraMs;
+					}
+					if (guard === "repetition-loop") repeatWarned = false;
+					else budgetWarned = false;
+				}).finally(() => { pausing = false; });
+			};
 			const killRepetition = (repeatCount: number, turns: number) => {
 				stopStallWatchdog();
 				if (!killing) {
@@ -1495,8 +1532,9 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				killChild();
 			};
 			// Repetition guard: steer once at 3 consecutive identical tool
-			// calls, hard-kill at 5. Shared by the watchdog tick and processLine.
+			// calls, pause or hard-kill at 5. Shared by the watchdog tick and processLine.
 			const applyRepeatGuard = (repeatCount: number, turns: number) => {
+				if (pausing) return;
 				if (repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
 					repeatWarned = true;
 					sendRpc(proc, {
@@ -1505,13 +1543,17 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					});
 				}
 				if (repeatCount >= REPEAT_KILL_COUNT) {
+					if (shouldPause("repetition-loop")) {
+						pauseAtGuard("repetition-loop");
+						return;
+					}
 					killRepetition(repeatCount, turns);
 				}
 			};
 			// Watchdog: lifespan cap, single-tool no-output cap, stall, then
 			// the progress-file repetition guard. First match wins.
 			const checkWatchdog = () => {
-				if (!watchdogActive || settled || wasAborted) return;
+				if (!watchdogActive || settled || wasAborted || pausing) return;
 				const now = Date.now();
 				if (now - startedAt > effectiveMaxDurationMs) {
 					stopStallWatchdog();
@@ -1677,8 +1719,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					applyRepeatGuard(repeatCount, currentResult.usage.turns);
 
 					// Two-stage turn budget (ADR-0006): soft grace at the
-					// budget (once), hard kill after the grace margin.
-					if (currentResult.usage.turns === maxTurns && !budgetWarned && !killing) {
+					// budget (once), pause or hard kill after the grace margin.
+					if (!pausing && currentResult.usage.turns === effectiveMaxTurns && !budgetWarned && !killing) {
 						budgetWarned = true;
 						// Tolerate rejection (e.g. agent not streaming anymore).
 						sendRpc(proc, {
@@ -1686,21 +1728,25 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 							message: "You are near your turn budget. Wrap up now and deliver your final answer.",
 						});
 					}
-					if (currentResult.usage.turns >= maxTurns + TURN_BUDGET_GRACE) {
-						stopStallWatchdog();
-						// First killer wins: buffered turn_end lines after a
-						// stall kill must not relabel the run as budget-exhausted.
-						// (The stall side is already guarded: budget kill calls
-						// stopStallWatchdog() first, so the stall timer no-ops.)
-						if (!killing) {
-							currentResult.stopReason = "turn-budget-exhausted";
-							currentResult.errorMessage =
-								`Turn budget exhausted: hard-killed at turn ${currentResult.usage.turns} ` +
-								`(soft grace steered at turn ${maxTurns}, hard limit ${maxTurns + TURN_BUDGET_GRACE}). ` +
-								`Captured output up to this turn is preserved.`;
-							currentResult.completedNormally = false;
+					if (!pausing && currentResult.usage.turns >= effectiveMaxTurns + TURN_BUDGET_GRACE) {
+						if (shouldPause("turn-budget-exhausted")) {
+							pauseAtGuard("turn-budget-exhausted");
+						} else {
+							stopStallWatchdog();
+							// First killer wins: buffered turn_end lines after a
+							// stall kill must not relabel the run as budget-exhausted.
+							// (The stall side is already guarded: budget kill calls
+							// stopStallWatchdog() first, so the stall timer no-ops.)
+							if (!killing) {
+								currentResult.stopReason = "turn-budget-exhausted";
+								currentResult.errorMessage =
+									`Turn budget exhausted: hard-killed at turn ${currentResult.usage.turns} ` +
+									`(soft grace steered at turn ${effectiveMaxTurns}, hard limit ${effectiveMaxTurns + TURN_BUDGET_GRACE}). ` +
+									`Captured output up to this turn is preserved.`;
+								currentResult.completedNormally = false;
+							}
+							killChild();
 						}
-						killChild();
 					}
 					emitUpdate();
 				}
@@ -2208,8 +2254,10 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		registerKill,
 		registerSteer,
 		onSession,
+		pause,
+		pauseOnGuards,
 	} = opts;
-	const effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+	let effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
 	const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 	const agent = opts.agentConfig ?? agents.find((a) => a.name === agentName);
 	if (!agent) {
@@ -2471,7 +2519,25 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 		let lastRevision = "";
 		let budgetWarned = false;
 		let repeatWarned = false;
+		let effectiveMaxTurns = maxTurns;
 		let lastProgress: ReturnType<typeof readProgressFile> = null;
+		const pauseGuards = new Set<string>(pauseOnGuards ?? []);
+		const shouldPause = (guard: PauseGuard) => pauseGuards.has(guard) && typeof pause === "function";
+		const pauseAtGuard = async (guard: PauseGuard, turns: number): Promise<"resumed" | "expired"> => {
+			if (!pause) return "expired";
+			const outcome = await pause({ guard, turns, elapsedMs: Date.now() - startedAt });
+			if (outcome.expired) return "expired";
+			if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
+				effectiveMaxTurns += Math.floor(outcome.extraTurns);
+			}
+			if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
+				effectiveMaxDurationMs += outcome.extraMs;
+			}
+			if (guard === "repetition-loop") repeatWarned = false;
+			else budgetWarned = false;
+			lastActivity = Date.now();
+			return "resumed";
+		};
 		while (true) {
 			if (signal?.aborted) {
 				await closePane();
@@ -2544,13 +2610,22 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			}
 			const now = Date.now();
 			// (a) Two-stage turn budget: soft grace steer once at the
-			// budget, hard kill after the grace margin.
+			// budget, pause or hard kill after the grace margin.
 			if (progress && typeof progress.turns === "number") {
-				if (progress.turns >= maxTurns && !budgetWarned) {
+				if (progress.turns >= effectiveMaxTurns && !budgetWarned) {
 					budgetWarned = true;
 					steer("You are near your turn budget. Wrap up now and deliver your final answer.");
 				}
-				if (progress.turns >= maxTurns + TURN_BUDGET_GRACE) {
+				if (progress.turns >= effectiveMaxTurns + TURN_BUDGET_GRACE) {
+					if (shouldPause("turn-budget-exhausted")) {
+						const outcome = await pauseAtGuard("turn-budget-exhausted", progress.turns);
+						if (outcome === "expired") {
+							if (signal?.aborted) { await closePane(); return abortResult(); }
+							finalStatus = "paused-expired";
+							break;
+						}
+						continue;
+					}
 					finalStatus = "turn-budget-exhausted";
 					break;
 				}
@@ -2573,13 +2648,22 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 				finalStatus = "stall-timeout";
 				break;
 			}
-			// (e) Repetition guard: one-time steer at 3, kill at 5.
+			// (e) Repetition guard: one-time steer at 3, pause or kill at 5.
 			if (progress && typeof progress.repeatCount === "number") {
 				if (progress.repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
 					repeatWarned = true;
 					steer("You already ran this exact call 3 times. Change approach or deliver your final answer now.");
 				}
 				if (progress.repeatCount >= REPEAT_KILL_COUNT) {
+					if (shouldPause("repetition-loop")) {
+						const outcome = await pauseAtGuard("repetition-loop", progress.turns ?? 0);
+						if (outcome === "expired") {
+							if (signal?.aborted) { await closePane(); return abortResult(); }
+							finalStatus = "paused-expired";
+							break;
+						}
+						continue;
+					}
 					finalStatus = "repetition-loop";
 					break;
 				}
@@ -2589,6 +2673,18 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 			}
 		}
 
+		if (signal?.aborted) {
+			await closePane();
+			return abortResult();
+		}
+		if (finalStatus === "paused-expired") {
+			currentResult.exitCode = 1;
+			currentResult.stopReason = "paused-expired";
+			currentResult.completedNormally = false;
+			currentResult.errorMessage = "Paused child expired before the parent resumed it.";
+			await closePane();
+			return currentResult;
+		}
 		if (finalStatus === "blocked") {
 			settled = true;
 			currentResult.exitCode = 1;
@@ -3011,8 +3107,21 @@ function formatElapsed(ms: number): string {
 	return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
 
+/** Parent-facing pause notice: names the guard and the decision the parent owes. */
+function pausedNoticeText(info: PauseInfo): string {
+	return (
+		`⏸ Run ${info.runId} — paused at the ${info.guard} guard after ${info.turns} turns (${formatElapsed(info.elapsedMs)}).\n\n` +
+		`The child is paused and its concurrency slot is released. Decide:\n` +
+		`- resume it with more budget: {action: "resume", runId: ${info.runId}, extraTurns: <n>, extraMs: <n>},\n` +
+		`- steer it with a correction, then resume: {action: "steer", runId: ${info.runId}, message: "..."},\n` +
+		`- or stop it: {action: "cancel", runId: ${info.runId}}.\n` +
+		`If left paused, it expires and is killed (stopReason paused-expired).`
+	);
+}
+
 /** Status line for one delivered run (async result push, ADR-0014). */
 function deliveryText(delivery: RunDelivery): string {
+	if (delivery.paused) return pausedNoticeText(delivery.paused);
 	const r = delivery.result;
 	const failed = isFailedResult(r);
 	const header = delivery.cancelled
@@ -3209,6 +3318,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			details: {
 				mode: "single" as const, results: [delivery.result], runId: delivery.runId,
 				deliveryId: delivery.deliveryId, cancelled: delivery.cancelled,
+				...(delivery.paused ? { paused: delivery.paused } : {}),
 				...usageDetails(delivery.runId),
 			} satisfies SubagentDetails,
 		};
@@ -3249,6 +3359,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 		},
 		now: () => Date.now(),
 		limits: () => ({ maxConcurrency: deps.getMaxConcurrency?.() ?? 4, maxQueuedRuns: deps.getMaxQueuedRuns?.() ?? 32 }),
+		pauseExpiryMs: () => deps.getPauseExpiryMs?.() ?? 900_000,
 	});
 	activeWatcher = watcher;
 
@@ -3581,7 +3692,18 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					details: details("single"),
 				};
 			}
-			if (params?.action === "resume") return error("resume is not implemented yet; pause-then-ask lands in a later block.");
+			if (params?.action === "resume") {
+				if (!Number.isSafeInteger(params.runId) || params.runId < 1) return error('resume requires {action: "resume", runId: <number>}. Use {action: "status"} to list paused runs.');
+				try {
+					const resumed = watcher.resume(params.runId, { extraTurns: params.extraTurns, extraMs: params.extraMs });
+					return {
+						content: [{ type: "text", text: `Resumed run ${resumed.runId} (${resumed.agent}) with +${resumed.extraTurns} turns and +${resumed.extraMs}ms; state is ${resumed.state}. Its final result arrives normally.` }],
+						details: details("single"),
+					};
+				} catch (failure) {
+					return error(`resume failed: ${failure instanceof Error ? failure.message : String(failure)}`);
+				}
+			}
 			if (params?.action === "cancel" || params?.action === "retry-delivery") {
 				if (!Number.isSafeInteger(params.runId) || params.runId < 1) return error(`${params.action} requires {action: "${params.action}", runId: <number>}. Use {action: "status"} to list runs.`);
 				const out = params.action === "cancel" ? watcher.cancel(params.runId) : watcher.retryDelivery(params.runId);
@@ -3649,7 +3771,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					// The side-effect handlers ride the original promise instead of an async wrapper:
 					// admission and chain settlement depend on the exact microtask order of the
 					// promise this returns, and an `await` here delays the owner's continuation.
-					start: ({ signal: ownedSignal, registerKill, registerSteer, onProgress }) => {
+					start: ({ signal: ownedSignal, registerKill, registerSteer, pause, onProgress }) => {
 						usageArtifacts?.markRunning();
 						const pending = runAgentCall({
 							defaultCwd: deps.getCwd(), dispatchDefaults, agents,
@@ -3661,7 +3783,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 							blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
 							extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
 							cwd: task.cwd, step: hasChain ? index + 1 : undefined,
-							signal: ownedSignal, registerKill, registerSteer, onProgress, onUpdate: partial,
+							signal: ownedSignal, registerKill, registerSteer, pause, pauseOnGuards: deps.getPauseOnGuards?.() ?? [], onProgress, onUpdate: partial,
 							makeDetails: (results) => details(mode, results),
 							sessionOpts: { persist: deps.getChildSessions?.() ?? true, parentSessionFile: deps.getParentSessionFile?.(ctx) },
 							resumeSession: resume,
@@ -3729,6 +3851,12 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				const handle = watcher.start(makeInput(tasks[0], 0, asyncMode ? undefined : onUpdate, resumeSession));
 				if (asyncMode) return acceptedResult([handle]);
 				const result = await handle.result;
+				if (result.stopReason === "paused" && result.paused) {
+					return {
+						content: [{ type: "text", text: pausedNoticeText(result.paused) }],
+						details: { ...details("single", [result]), paused: result.paused },
+					};
+				}
 				if (isFailedResult(result)) return error(withTouchedFiles(`Agent ${result.stopReason || "failed"}: ${getResultOutput(result)}`, result.messages), "single", [result]);
 				return { content: [{ type: "text", text: withTouchedFiles(withSessionNote(result, getFinalOutput(result.messages) || "(no output)"), result.messages) }], details: details("single", [result]) };
 			} catch (failure) {

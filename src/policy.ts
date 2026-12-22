@@ -58,6 +58,10 @@ ${fleet || "(no agents discovered — inform the user that the fleet is empty)"}
 
 Call \`delegate\` with \`{action: "list"}\` to re-check the fleet mid-session (the listing reflects agents added after session start).
 ${flows}
+### Paused runs
+
+A \`paused\` result means the watchdog stopped a child at a guard (the message names it: \`turn-budget-exhausted\` or \`repetition-loop\`) instead of killing it. Decide: \`resume\` it with more turns or time (\`{action: "resume", runId, extraTurns, extraMs}\`), \`steer\` the child with a correction and then \`resume\`, or \`cancel\` it. A paused child left too long is killed with \`paused-expired\`.
+
 ### Rules
 
 1. Any task involving reading, searching, writing, editing files, or running commands goes through \`delegate\`. Never say you cannot do something — delegate it.

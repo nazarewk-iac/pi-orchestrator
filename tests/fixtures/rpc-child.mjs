@@ -130,6 +130,25 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 			turn();
 			return;
 		}
+		if (scenario === "repeat-pause" || scenario === "budget-pause") {
+			const releaseFile = path.join(directory, "release");
+			const settleOnRelease = () => {
+				const timer = setInterval(() => {
+					if (!fs.existsSync(releaseFile)) return;
+					clearInterval(timer);
+					writeProgress({ turns: 2, repeatCount: 0, lastEventAt: Date.now() });
+					emit({ type: "agent_settled" });
+				}, 10);
+			};
+			if (scenario === "repeat-pause") {
+				writeProgress({ turns: 1, repeatCount: 5, lastEventAt: Date.now() });
+				turn();
+			} else {
+				for (let i = 0; i < 8; i++) turn();
+			}
+			settleOnRelease();
+			return;
+		}
 		if (scenario === "cancel" || scenario === "ignore-term" || scenario === "stall") return;
 		if (scenario === "noise") {
 			let n = 0;
