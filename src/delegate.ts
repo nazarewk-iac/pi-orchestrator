@@ -2526,7 +2526,7 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 					}
 					// (d) Stall: only when no tool is in flight.
 					if (!progress?.currentTool && now - lastActivity > stallTimeoutMs) {
-						finalStatus = progress ? "stall-timeout" : "timeout";
+						finalStatus = "stall-timeout";
 						break;
 					}
 					// (e) Repetition guard: one-time steer at 3, kill at 5.
@@ -2721,11 +2721,8 @@ export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<
 
 		currentResult.exitCode = 1;
 		currentResult.completedNormally = false;
-		currentResult.stopReason = finalStatus === "timeout" ? "timeout" : "no_result";
-		currentResult.errorMessage =
-			finalStatus === "timeout"
-				? `Herdr run timed out after ${Math.round(stallTimeoutMs / 1000)}s without activity (pane ${paneId}, agent ${herdrName}).`
-				: `Herdr agent ${herdrName} settled without writing its result file (pane ${paneId}).`;
+		currentResult.stopReason = "no_result";
+		currentResult.errorMessage = `Herdr agent ${herdrName} settled without writing its result file (pane ${paneId}).`;
 		try {
 			const tail = await herdrAgentRead(herdrName, 40);
 			if (tail.trim()) currentResult.stderr = tail.trim();

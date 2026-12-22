@@ -19,6 +19,7 @@ function herdrHarness(
 	t: { after: (fn: () => void) => void },
 	scenario: string,
 	overrides: Partial<RunSingleAgentOptions> = {},
+	stubEnv: Record<string, string> = {},
 ) {
 	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "herdr-runner-test-"));
 	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -41,8 +42,17 @@ function herdrHarness(
 	process.env.HERDR_STUB_LOG = logFile;
 	process.env.HERDR_STUB_STATE = stateFile;
 	process.env.HERDR_STUB_SCENARIO = scenario;
+	const previousStub: Record<string, string | undefined> = {};
+	for (const [key, value] of Object.entries(stubEnv)) {
+		previousStub[key] = process.env[key];
+		process.env[key] = value;
+	}
 	t.after(() => {
 		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		for (const [key, value] of Object.entries(previousStub)) {
 			if (value === undefined) delete process.env[key];
 			else process.env[key] = value;
 		}
@@ -201,13 +211,21 @@ test("herdr runner: no result closes the pane and keeps pane diagnostics", async
 	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
 });
 
-test("herdr runner: timeout fails with timeout and closes the pane", async (t) => {
+test("herdr runner: timeout fails with stall-timeout and closes the pane", async (t) => {
 	const h = herdrHarness(t, "timeout", { stallTimeoutMs: 250 });
 	const result = await runSingleAgentHerdr(h.options);
 	assert.equal(result.completedNormally, false);
-	assert.equal(result.stopReason, "timeout");
-	assert.match(result.errorMessage ?? "", /timed out/);
+	assert.equal(result.stopReason, "stall-timeout");
+	assert.match(result.errorMessage ?? "", /no progress/);
 	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
+test("herdr runner: a child with no progress file still stalls out", async (t) => {
+	const h = herdrHarness(t, "timeout", { stallTimeoutMs: 150 });
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "stall-timeout");
+	assert.match(result.errorMessage ?? "", /no progress/);
 });
 
 test("herdr runner: an empty settled result is a failure, not success", async (t) => {
@@ -255,6 +273,94 @@ test("herdr runner: a working agent survives wait timeouts during long tool work
 	assert.equal(result.stopReason, "stop");
 	const waits = h.log().filter((e) => e.args[0] === "agent" && e.args[1] === "wait");
 	assert.ok(waits.length >= 4, `expected repeated waits, got ${waits.length}`);
+});
+
+test("herdr steers once at maxTurns", async (t) => {
+	const h = herdrHarness(
+		t,
+		"progress-budget",
+		{ maxTurns: 20, stallTimeoutMs: 200 },
+		{ HERDR_STUB_MAX_TURNS: "20" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	const steerText = (entry: any): string => entry.args[3] ?? "";
+	const isSteer = (entry: any) =>
+		entry.args[0] === "agent" && entry.args[1] === "prompt" && /near your turn budget/.test(steerText(entry));
+	const deadline = Date.now() + 2000;
+	while (Date.now() < deadline && !h.log().some(isSteer)) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal(h.log().filter(isSteer).length, 1, JSON.stringify(h.log()));
+});
+
+test("herdr kills at maxTurns + grace with turn-budget-exhausted", async (t) => {
+	const h = herdrHarness(
+		t,
+		"progress-budget",
+		{ maxTurns: 20, stallTimeoutMs: 200 },
+		{ HERDR_STUB_MAX_TURNS: "20" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "turn-budget-exhausted");
+	assert.match(result.errorMessage ?? "", /hard-killed at turn 25/);
+	assert.match(result.errorMessage ?? "", /soft grace steered at turn 20, hard limit 25/);
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
+test("herdr kills on maxDurationMs with lifespan-exceeded", async (t) => {
+	const h = herdrHarness(t, "progress-long-running", { maxDurationMs: 200, stallTimeoutMs: 300 });
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "lifespan-exceeded");
+	assert.match(result.errorMessage ?? "", /Lifespan exceeded/);
+	assert.match(result.errorMessage ?? "", /preserved/);
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
+test("herdr open tool is not a stall", async (t) => {
+	const h = herdrHarness(
+		t,
+		"progress-tool-open",
+		{ stallTimeoutMs: 30, toolTimeoutMs: 60_000 },
+		{ HERDR_STUB_TOOL_STARTED_OFFSET_MS: "0" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+});
+
+test("herdr kills a long-open tool with tool-timeout", async (t) => {
+	const h = herdrHarness(
+		t,
+		"progress-tool-open",
+		{ toolTimeoutMs: 200, stallTimeoutMs: 1000 },
+		{ HERDR_STUB_TOOL_STARTED_OFFSET_MS: "5000" },
+	);
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "tool-timeout");
+	assert.match(result.errorMessage ?? "", /Tool timeout: tool bash open for/);
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
+});
+
+test("herdr steers once then kills on repetition-loop", async (t) => {
+	const h = herdrHarness(t, "progress-repeat", { stallTimeoutMs: 200 });
+	const result = await runSingleAgentHerdr(h.options);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "repetition-loop");
+	assert.match(result.errorMessage ?? "", /Repetition loop: killed after 5 identical tool calls/);
+	const isSteer = (entry: any) =>
+		entry.args[0] === "agent" &&
+		entry.args[1] === "prompt" &&
+		/3 times/.test(entry.args[3] ?? "");
+	const deadline = Date.now() + 2000;
+	while (Date.now() < deadline && !h.log().some(isSteer)) {
+		await new Promise((resolve) => setTimeout(resolve, 20));
+	}
+	assert.equal(h.log().filter(isSteer).length, 1, JSON.stringify(h.log()));
+	assert.ok(h.log().some((e) => e.args[0] === "pane" && e.args[1] === "close"));
 });
 
 test("herdr runner: abort closes the pane and returns an aborted result", async (t) => {

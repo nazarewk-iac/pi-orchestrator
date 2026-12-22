@@ -8,3 +8,14 @@ Subagents (children run `pi --mode rpc --no-session`) can idle or spiral indefin
 - Hard-kill only (kill immediately at the budget): no wrap-up chance, loses near-done work — rejected.
 
 The budget counts turns, but a child stalled mid-turn emits no events — a hung tool call or dead model stream idles forever without spending a turn, so the budget alone cannot reap it. A wall-clock stall watchdog complements the budget (orchestrator.json `stallTimeoutMs`, default 600000 ms): any line on the child's stdout resets it, and a child that stays silent for the timeout is hard-killed through the same path as budget exhaustion and reported as failed (`stall-timeout`) with partial output preserved. This extends ADR-0006's own motivation — a run that hangs is as much a runaway as one that spirals — so the watchdog lives in the same decision record rather than a new one.
+
+## Amendment 2026-12-16 — Herdr parity, lifespan cap, tool-aware stall, repetition guard
+
+The two-stage turn budget, the stall watchdog, and the failure stop reasons now apply to both delegate backends (RPC and the Herdr pane runner) with identical semantics:
+
+- **Herdr parity for the turn budget**: the Herdr runner steers once at `maxTurns` and hard-kills at `maxTurns + 5` with `turn-budget-exhausted`, reading turn counts from the child's progress file (`PI_ORCHESTRATOR_PROGRESS_FILE`).
+- **Lifespan cap**: `maxDurationMs` (default 3600000 ms) is a hard wall-clock cap on the whole run. Reaching it kills the child and reports `lifespan-exceeded`, naming an open tool in the message when one is in flight.
+- **Tool-aware stall**: a stall is now "no progress while no tool call is open". While a tool call is open, the run is bounded by `toolTimeoutMs` (default 1800000 ms) instead, and an open tool older than that is killed with `tool-timeout`; a long-open tool is never mislabeled as a stall. The Herdr runner's legacy `timeout` stop reason for a child without a progress file is removed: a stall is always `stall-timeout` with the "no progress" wording, including for a child that writes no progress file.
+- **Repetition guard**: the child's progress file reports consecutive identical tool calls; the runner steers once at 3 and hard-kills at 5 with `repetition-loop`.
+
+Original wording above is kept as history; where it says any stdout line resets the stall, the RPC backend still behaves that way, while the Herdr backend uses the child's progress file and treats an open tool as in-flight rather than stalled.

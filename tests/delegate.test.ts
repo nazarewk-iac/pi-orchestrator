@@ -2035,3 +2035,92 @@ test("p2p passes the router endpoint to the child only when the config enables i
 	assert.equal(on.calls[0].p2p?.runId >= 1, true);
 	await on.emit("session_shutdown");
 });
+
+// ── RPC progress guards (ADR-0006 amendment): lifespan, tool timeout, stall, repetition ──
+
+function rpcProgressHarness(
+	t: { after: (fn: () => void) => void },
+	scenario: string,
+	overrides: Record<string, unknown> = {},
+) {
+	const directory = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-rpc-progress-"));
+	t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+	const options = {
+		defaultCwd: directory,
+		dispatchDefaults: { model: TEST_MODEL, thinkingLevel: "low" },
+		agents: [{ name: "worker", description: "test worker", source: "project", filePath: "worker.md", systemPrompt: "", tools: ["read"] }],
+		agentName: "worker",
+		task: "test task",
+		maxTurns: 20,
+		stallTimeoutMs: 5000,
+		maxDurationMs: 3600000,
+		toolTimeoutMs: 1800000,
+		blockedTools: [],
+		extensions: ["fixture-extension"],
+		parentPrompt: undefined,
+		getAllTools: () => [],
+		cwd: undefined,
+		step: undefined,
+		signal: undefined,
+		onUpdate: undefined,
+		makeDetails: (results: unknown[]) => ({ mode: "single", results }),
+		sessionOpts: { persist: false },
+		invocation: { command: process.execPath, argsPrefix: [path.resolve("tests/fixtures/rpc-child.mjs"), scenario, directory] },
+		...overrides,
+	};
+	const audit = () => JSON.parse(fs.readFileSync(path.join(directory, "audit.json"), "utf8"));
+	return { options, directory, audit };
+}
+
+test("RPC hard-kills on maxDurationMs with lifespan-exceeded", { timeout: 5000 }, async (t) => {
+	const h = rpcProgressHarness(t, "lifespan", { maxDurationMs: 100, stallTimeoutMs: 5000, toolTimeoutMs: 5000 });
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "lifespan-exceeded");
+	assert.match(result.errorMessage ?? "", /Lifespan exceeded/);
+	assert.match(result.errorMessage ?? "", /preserved/);
+});
+
+test("RPC names the open tool in the lifespan-exceeded message", { timeout: 5000 }, async (t) => {
+	const h = rpcProgressHarness(t, "lifespan-open-tool", { maxDurationMs: 100, stallTimeoutMs: 5000, toolTimeoutMs: 5000 });
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "lifespan-exceeded");
+	assert.match(result.errorMessage ?? "", /open tool bash/);
+});
+
+test("RPC kills a long-open tool with tool-timeout", { timeout: 5000 }, async (t) => {
+	const h = rpcProgressHarness(t, "tool-timeout", { toolTimeoutMs: 100, stallTimeoutMs: 5000, maxDurationMs: 5000 });
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "tool-timeout");
+	assert.match(result.errorMessage ?? "", /Tool timeout: tool bash/);
+});
+
+test("RPC stall-timeout only when no tool is open", { timeout: 5000 }, async (t) => {
+	const open = rpcProgressHarness(t, "tool-open-then-done", { stallTimeoutMs: 80, toolTimeoutMs: 5000, maxDurationMs: 5000 });
+	const ok = await runSingleAgent(open.options as any);
+	assert.equal(ok.completedNormally, true, JSON.stringify(ok));
+	const stalled = rpcProgressHarness(t, "stall", { stallTimeoutMs: 80, toolTimeoutMs: 5000, maxDurationMs: 5000 });
+	const dead = await runSingleAgent(stalled.options as any);
+	assert.equal(dead.completedNormally, false);
+	assert.equal(dead.stopReason, "stall-timeout");
+	assert.match(dead.errorMessage ?? "", /no progress/);
+});
+
+test("RPC steers once at repeatCount 3", { timeout: 5000 }, async (t) => {
+	const h = rpcProgressHarness(t, "repeat-steer");
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	const steers = h.audit().commands.filter((command: { type: string }) => command.type === "steer");
+	assert.equal(steers.length, 1);
+	assert.match(steers[0].message, /3 times/);
+});
+
+test("RPC kills at repeatCount 5 with repetition-loop", { timeout: 5000 }, async (t) => {
+	const h = rpcProgressHarness(t, "repeat-kill");
+	const result = await runSingleAgent(h.options as any);
+	assert.equal(result.completedNormally, false);
+	assert.equal(result.stopReason, "repetition-loop");
+	assert.match(result.errorMessage ?? "", /Repetition loop/);
+});

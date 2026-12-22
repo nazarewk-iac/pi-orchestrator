@@ -275,7 +275,15 @@ exists. Off by default because it widens what a child can do.
 
 A per-agent frontmatter `maxTurns` overrides this config default; invalid runtime values fall back to the default.
 
-`stallTimeoutMs` controls the wall-clock stall watchdog: any line a child writes to stdout resets the timer, and a child silent for this long is hard-killed and reported as failed with a `stall-timeout` reason, preserving output produced so far. There is no disable switch: to effectively disable it, set a huge value.
+`maxDurationMs` (default `3600000`, one hour) is a hard wall-clock lifespan cap: a run that reaches it is terminated and reported as failed with a `lifespan-exceeded` reason, preserving output produced so far.
+
+`toolTimeoutMs` (default `1800000`, thirty minutes) bounds a single open tool call: a tool call left open longer than this is terminated and reported as failed with a `tool-timeout` reason, preserving output produced so far.
+
+`stallTimeoutMs` (default `600000`, ten minutes) controls the wall-clock stall watchdog. A stall means no progress while no tool call is open: while a tool call is open the run is bounded by `toolTimeoutMs` instead, so long tool work never counts as a stall. A child that makes no progress while no tool call is open for this long is hard-killed and reported as failed with a `stall-timeout` reason, preserving output produced so far. For the RPC backend any line a child writes to stdout counts as progress; the Herdr backend reads the child's progress file, and a child with no progress file still stalls out on silence. There is no disable switch: to effectively disable a limit, set a huge value.
+
+The repetition guard steers once after 3 consecutive identical tool calls and hard-kills at 5 with a `repetition-loop` reason.
+
+A failed run's `stopReason` names why it ended. Watchdog and guard reasons: `turn-budget-exhausted`, `lifespan-exceeded`, `tool-timeout`, `stall-timeout`, `repetition-loop`. Other failure reasons: `error`, `aborted`, `blocked`, `no_result`, `timeout`, plus child-reported `length`, `toolUse`, and `deferred`.
 
 ## Match custom and local extensions
 

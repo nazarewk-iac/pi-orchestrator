@@ -64,6 +64,21 @@ function writeResult(state, text, extra = {}) {
 	fs.writeFileSync(state.resultFile, JSON.stringify(payload, null, 2));
 	fs.writeFileSync(state.resultFile.replace(/\.json$/, ".md"), text);
 }
+function writeProgress(state, payload) {
+	if (!state.progressFile) return;
+	fs.mkdirSync(state.progressFile.replace(/\/[^/]+$/, ""), { recursive: true });
+	const data = {
+		turns: 0,
+		toolTurns: 0,
+		currentTool: null,
+		currentToolStartedAt: null,
+		lastEventAt: Date.now(),
+		repeatCount: 0,
+		updatedAt: Date.now(),
+		...payload,
+	};
+	fs.writeFileSync(state.progressFile, JSON.stringify(data, null, 2));
+}
 
 log({ args, scenario });
 const [group, command, ...rest] = args;
@@ -80,6 +95,7 @@ if (group === "pane" && command === "split") {
 		}
 	}
 	state.resultFile = env.PI_ORCHESTRATOR_RESULT_FILE;
+	state.progressFile = env.PI_ORCHESTRATOR_PROGRESS_FILE;
 	state.agent = env.PI_ORCHESTRATOR_AGENT;
 	state.paneEnv = env;
 	writeState(state);
@@ -113,6 +129,17 @@ if (group === "agent" && command === "start") {
 }
 if (group === "agent" && command === "prompt") {
 	const state = readState();
+	if (scenario.startsWith("progress-")) {
+		const first = (state.prompts || 0) === 0;
+		state.prompts = (state.prompts || 0) + 1;
+		if (first) {
+			state.status = "working";
+			state.revision = (state.revision || 1) + 1;
+			writeState(state);
+		}
+		emit({ type: "prompt_submitted", agent: agentInfo(state) });
+		process.exit(0);
+	}
 	state.prompts = (state.prompts || 0) + 1;
 	state.revision = (state.revision || 1) + 1;
 	if (scenario === "success" || scenario === "start-busy-once") {
@@ -148,7 +175,42 @@ if (group === "agent" && command === "get") {
 }
 if (group === "agent" && command === "wait") {
 	const state = readState();
-	if (scenario === "timeout" || scenario === "cancel") {
+	if (scenario.startsWith("progress-")) {
+		state.waitCount = (state.waitCount || 0) + 1;
+		const n = state.waitCount;
+		writeState(state);
+		const failTimeout = () => setTimeout(() => fail("timeout", "timed out waiting for agent status"), 50);
+		if (scenario === "progress-budget") {
+			const maxTurns = Number(process.env.HERDR_STUB_MAX_TURNS || 20);
+			writeProgress(state, { turns: n >= 2 ? maxTurns + 5 : maxTurns, lastEventAt: Date.now() });
+			failTimeout();
+		} else if (scenario === "progress-tool-open") {
+			if (n >= 2) {
+				writeProgress(state, { turns: 2, currentTool: null, currentToolStartedAt: null, lastEventAt: Date.now() });
+				writeResult(state, "worker done after tool");
+				state.status = "idle";
+				writeState(state);
+				emit({ type: "agent_info", agent: agentInfo(state) });
+				process.exit(0);
+			}
+			const offset = Number(process.env.HERDR_STUB_TOOL_STARTED_OFFSET_MS || 0);
+			writeProgress(state, {
+				turns: 1,
+				currentTool: "bash",
+				currentToolStartedAt: Date.now() - offset,
+				lastEventAt: Date.now() - 10_000,
+			});
+			failTimeout();
+		} else if (scenario === "progress-repeat") {
+			writeProgress(state, { turns: 2, repeatCount: n >= 2 ? 5 : 3, lastEventAt: Date.now() });
+			failTimeout();
+		} else if (scenario === "progress-long-running") {
+			writeProgress(state, { turns: n, lastEventAt: Date.now() });
+			failTimeout();
+		} else {
+			fail("unsupported", `unsupported progress scenario: ${scenario}`);
+		}
+	} else if (scenario === "timeout" || scenario === "cancel") {
 		setTimeout(() => fail("timeout", "timed out waiting for agent status"), 50);
 	} else if (scenario === "working-then-result") {
 		state.waitCount = (state.waitCount || 0) + 1;

@@ -25,6 +25,15 @@ const assistant = (text) => ({
 });
 const partial = () => emit({ type: "message_end", message: assistant("partial output") });
 const turn = () => emit({ type: "turn_end", message: { role: "assistant", content: [{ type: "toolCall", name: "read", id: "t", arguments: {} }] } });
+const progressFile = process.env.PI_ORCHESTRATOR_PROGRESS_FILE;
+const writeProgress = (payload) => {
+	if (!progressFile) return;
+	fs.mkdirSync(path.dirname(progressFile), { recursive: true });
+	fs.writeFileSync(progressFile, JSON.stringify({
+		turns: 0, toolTurns: 0, currentTool: null, currentToolStartedAt: null,
+		lastEventAt: Date.now(), repeatCount: 0, updatedAt: Date.now(), ...payload,
+	}));
+};
 setInterval(() => {}, 1000);
 save();
 if (scenario === "early-exit") {
@@ -59,6 +68,11 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 	} else if (command.type === "steer") {
 		emit({ type: "response", id: command.id, success: true });
 		if (scenario === "budget") for (let i = 0; i < 5; i++) turn();
+		if (scenario === "repeat-steer") {
+			writeProgress({ turns: 2, repeatCount: 4, lastEventAt: Date.now() });
+			turn();
+			emit({ type: "agent_settled" });
+		}
 	} else if (command.type === "prompt") {
 		if (scenario === "rejected") {
 			emit({ type: "response", id: command.id, success: false, error: "fixture rejection" });
@@ -67,6 +81,30 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 		emit({ type: "response", id: command.id, success: true });
 		if (scenario === "malformed") process.stdout.write('not json\nnull\n42\n{"broken":\n');
 		partial();
+		if (scenario === "lifespan") {
+			writeProgress({ turns: 1, lastEventAt: Date.now() });
+			return;
+		}
+		if (scenario === "lifespan-open-tool" || scenario === "tool-timeout") {
+			writeProgress({ turns: 1, currentTool: "bash", currentToolStartedAt: Date.now(), lastEventAt: Date.now() });
+			emit({ type: "tool_execution_start", toolName: "bash" });
+			return;
+		}
+		if (scenario === "tool-open-then-done") {
+			writeProgress({ turns: 1, currentTool: "bash", currentToolStartedAt: Date.now(), lastEventAt: Date.now() });
+			emit({ type: "tool_execution_start", toolName: "bash" });
+			setTimeout(() => {
+				writeProgress({ turns: 1, currentTool: null, currentToolStartedAt: null, lastEventAt: Date.now() });
+				emit({ type: "tool_execution_end", toolName: "bash" });
+				emit({ type: "agent_settled" });
+			}, 250);
+			return;
+		}
+		if (scenario === "repeat-steer" || scenario === "repeat-kill") {
+			writeProgress({ turns: 1, repeatCount: scenario === "repeat-kill" ? 5 : 3, lastEventAt: Date.now() });
+			turn();
+			return;
+		}
 		if (scenario === "cancel" || scenario === "ignore-term" || scenario === "stall") return;
 		if (scenario === "noise") {
 			let n = 0;
