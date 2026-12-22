@@ -319,6 +319,17 @@ export type ChildProgress = {
 	updatedAt: number;
 };
 
+/** Deterministic JSON for a tool-call signature: object keys sorted recursively. */
+function canonicalJson(value: unknown): string {
+	if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	const obj = value as Record<string, unknown>;
+	return `{${Object.keys(obj)
+		.sort()
+		.map((key) => `${JSON.stringify(key)}:${canonicalJson(obj[key])}`)
+		.join(",")}}`;
+}
+
 /**
  * Child-side progress writer for the Herdr pane backend: the parent sets
  * PI_ORCHESTRATOR_PROGRESS_FILE (independent of PI_ORCHESTRATOR_RESULT_FILE),
@@ -349,7 +360,27 @@ export function installChildProgressWriter(pi: any): void {
 			/* best-effort progress file */
 		}
 	};
+	let lastSignature: string | null = null;
 	pi.on("message_end", async () => {
+		progress.lastEventAt = Date.now();
+		write();
+	});
+	pi.on("tool_execution_start", async (event: any) => {
+		const toolName = typeof event?.toolName === "string" ? event.toolName : "";
+		progress.currentTool = toolName;
+		progress.currentToolStartedAt = Date.now();
+		const signature = `${toolName}\u0000${canonicalJson(event?.args ?? null)}`;
+		if (signature === lastSignature) {
+			progress.repeatCount++;
+		} else {
+			lastSignature = signature;
+			progress.repeatCount = 1;
+		}
+		write();
+	});
+	pi.on("tool_execution_end", async () => {
+		progress.currentTool = null;
+		progress.currentToolStartedAt = null;
 		progress.lastEventAt = Date.now();
 		write();
 	});

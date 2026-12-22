@@ -137,6 +137,10 @@ const DEFAULT_MAX_DURATION_MS = 3_600_000;
 const DEFAULT_TOOL_TIMEOUT_MS = 1_800_000;
 /** How often the stall watchdog checks for silence. */
 const STALL_CHECK_INTERVAL_MS = 15_000;
+/** Repetition guard: steer once at this many consecutive identical tool calls. */
+const REPEAT_STEER_COUNT = 3;
+/** Repetition guard: hard-kill at this many consecutive identical tool calls. */
+const REPEAT_KILL_COUNT = 5;
 
 // ── Fleet widget state (live subagent progress) ─────────────────────────────
 
@@ -1199,6 +1203,23 @@ export interface RunSingleAgentOptions {
 
 export type RunAgent = (options: RunSingleAgentOptions) => Promise<SingleResult>;
 
+/** Best-effort read of the child's progress file (see installChildProgressWriter). */
+function readProgressFile(progressFile: string | undefined): {
+	turns?: number;
+	currentTool?: string | null;
+	currentToolStartedAt?: number | null;
+	lastEventAt?: number;
+	repeatCount?: number;
+} | null {
+	if (!progressFile) return null;
+	try {
+		const parsed = JSON.parse(fs.readFileSync(progressFile, "utf8"));
+		return parsed && typeof parsed === "object" ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
 export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<SingleResult> {
 	const {
 		defaultCwd,
@@ -1208,6 +1229,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		task,
 		maxTurns,
 		stallTimeoutMs,
+		maxDurationMs,
+		toolTimeoutMs,
 		blockedTools,
 		extensions,
 		parentPrompt,
@@ -1278,6 +1301,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 	let tmpPromptPath: string | null = null;
 	let tmpParentPromptDir: string | null = null;
 	let parentPromptFilePath: string | undefined;
+	let progressDir: string | null = null;
+	let progressFile: string | undefined;
 
 	const currentResult: SingleResult = {
 		agent: agentName,
@@ -1363,15 +1388,27 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 
 		if (signal?.aborted) return abortResult();
 
+		// Child-side progress file: the child's extension atomically writes its
+		// live counters (current tool, repeat count, turns) here; the parent
+		// reads it for the watchdog and repetition guard.
+		progressDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-orchestrator-progress-"));
+		progressFile = path.join(progressDir, "progress.json");
+
 		let wasAborted = false;
 		let settled = false;
 		let budgetWarned = false;
+		let repeatWarned = false;
 
 		// Stall watchdog (ADR-0006): a child stalled mid-turn emits no events,
 		// so the turn budget never fires. Any stdout line resets lastEventAt;
 		// silence past stallTimeoutMs is hard-killed like budget exhaustion.
 		let watchdogActive = true;
 		let lastEventAt = Date.now();
+		const startedAt = Date.now();
+		let currentTool: string | null = null;
+		let currentToolStartedAt = 0;
+		const effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+		const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 		let stallTimer: NodeJS.Timeout | undefined;
 		const stopStallWatchdog = () => {
 			if (watchdogActive) {
@@ -1407,6 +1444,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					// (config forwardParentPrompt; see installChildParentPrompt
 					// in index.ts).
 					...(parentPromptFilePath ? { PI_ORCHESTRATOR_PARENT_PROMPT_FILE: parentPromptFilePath } : {}),
+					...(progressFile ? { PI_ORCHESTRATOR_PROGRESS_FILE: progressFile } : {}),
 				},
 			});
 			// Swallow EPIPE: the child may die before/while we write a command.
@@ -1433,20 +1471,65 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				killChild();
 			};
 
+			const killRepetition = (repeatCount: number, turns: number) => {
+				stopStallWatchdog();
+				if (!killing) {
+					currentResult.stopReason = "repetition-loop";
+					currentResult.errorMessage = `Repetition loop: killed after ${repeatCount} identical tool calls (turn ${turns}). Captured output up to this point is preserved.`;
+					currentResult.completedNormally = false;
+				}
+				killChild();
+			};
+			// Watchdog: lifespan cap, single-tool cap, stall, then the
+			// progress-file repetition guard. First match wins.
+			const checkWatchdog = () => {
+				if (!watchdogActive || settled || wasAborted) return;
+				const now = Date.now();
+				if (now - startedAt > effectiveMaxDurationMs) {
+					stopStallWatchdog();
+					let message = `Lifespan exceeded: hard-killed after ${Math.round((now - startedAt) / 1000)}s`;
+					if (currentTool) {
+						message += ` (open tool ${currentTool} for ${Math.round((now - currentToolStartedAt) / 1000)}s)`;
+					}
+					message += ". Captured output up to this point is preserved.";
+					currentResult.stopReason = "lifespan-exceeded";
+					currentResult.errorMessage = message;
+					currentResult.completedNormally = false;
+					killChild();
+					return;
+				}
+				if (currentTool && now - currentToolStartedAt > effectiveToolTimeoutMs) {
+					stopStallWatchdog();
+					currentResult.stopReason = "tool-timeout";
+					currentResult.errorMessage =
+						`Tool timeout: tool ${currentTool} open for ${Math.round((now - currentToolStartedAt) / 1000)}s ` +
+						`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
+					currentResult.completedNormally = false;
+					killChild();
+					return;
+				}
+				if (!currentTool && now - lastEventAt > stallTimeoutMs) {
+					stopStallWatchdog();
+					currentResult.stopReason = "stall-timeout";
+					currentResult.errorMessage =
+						`Stall timeout: no progress for ${Math.round(stallTimeoutMs / 1000)}s ` +
+						`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
+					currentResult.completedNormally = false;
+					killChild();
+					return;
+				}
+				const snapshot = readProgressFile(progressFile);
+				if (snapshot && typeof snapshot.repeatCount === "number" && snapshot.repeatCount >= REPEAT_KILL_COUNT) {
+					killRepetition(snapshot.repeatCount, currentResult.usage.turns || snapshot.turns || 0);
+				}
+			};
 			// Interval body references killChild, so the timer starts inside
 			// the executor. Cleared by stopStallWatchdog() on every terminal
 			// path (settle, budget kill, stall kill, abort, close/error).
-			stallTimer = setInterval(() => {
-				if (!watchdogActive || settled || wasAborted) return;
-				if (Date.now() - lastEventAt <= stallTimeoutMs) return;
-				stopStallWatchdog();
-				currentResult.stopReason = "stall-timeout";
-				currentResult.errorMessage =
-					`Stall timeout: no output for ${Math.round(stallTimeoutMs / 1000)}s ` +
-					`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
-				currentResult.completedNormally = false;
-				killChild();
-			}, Math.max(1, Math.min(stallTimeoutMs, STALL_CHECK_INTERVAL_MS)));
+			stallTimer = setInterval(
+				checkWatchdog,
+				Math.max(1, Math.min(stallTimeoutMs, effectiveToolTimeoutMs, effectiveMaxDurationMs, STALL_CHECK_INTERVAL_MS)),
+			);
 			stallTimer.unref?.();
 
 			// Awaited RPC commands (sub-session setup): id-matched waiters, fed
@@ -1466,6 +1549,15 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				}
 
 				if (!event || typeof event !== "object") return;
+
+				// Tool tracking for the single-tool timeout.
+				if (event.type === "tool_execution_start") {
+					currentTool = typeof event.toolName === "string" ? event.toolName : null;
+					currentToolStartedAt = Date.now();
+				} else if (event.type === "tool_execution_end") {
+					currentTool = null;
+					currentToolStartedAt = 0;
+				}
 
 				// Command responses (rpc.md): the prompt was rejected before
 				// acceptance → fail the run. Failures AFTER acceptance arrive
@@ -1532,6 +1624,21 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					currentResult.usage.turns++;
 					if (isToolTurn(event.message as Message, event.toolResults)) {
 						currentResult.usage.toolTurns++;
+					}
+
+					// Repetition guard: the child's progress file carries the
+					// consecutive-identical-tool-call count.
+					const snapshot = readProgressFile(progressFile);
+					const repeatCount = typeof snapshot?.repeatCount === "number" ? snapshot.repeatCount : 0;
+					if (repeatCount === REPEAT_STEER_COUNT && !repeatWarned) {
+						repeatWarned = true;
+						sendRpc(proc, {
+							type: "steer",
+							message: "You already ran this exact call 3 times. Change approach or deliver your final answer now.",
+						});
+					}
+					if (repeatCount >= REPEAT_KILL_COUNT) {
+						killRepetition(repeatCount, currentResult.usage.turns);
 					}
 
 					// Two-stage turn budget (ADR-0006): soft grace at the
@@ -1727,6 +1834,12 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		if (tmpParentPromptDir)
 			try {
 				fs.rmdirSync(tmpParentPromptDir);
+			} catch {
+				/* ignore */
+			}
+		if (progressDir)
+			try {
+				fs.rmSync(progressDir, { recursive: true, force: true });
 			} catch {
 				/* ignore */
 			}
@@ -2547,6 +2660,8 @@ export interface AgentOverrides {
 	tools?: string[];
 	blockTools?: string[];
 	maxTurns?: number;
+	maxDurationMs?: number;
+	toolTimeoutMs?: number;
 	systemPrompt?: string;
 }
 
@@ -2560,6 +2675,8 @@ export function applyAgentOverrides(base: AgentConfig, overrides: AgentOverrides
 		tools: overrides.tools ?? base.tools,
 		blockTools: overrides.blockTools ?? base.blockTools,
 		maxTurns: overrides.maxTurns ?? base.maxTurns,
+		maxDurationMs: overrides.maxDurationMs ?? base.maxDurationMs,
+		toolTimeoutMs: overrides.toolTimeoutMs ?? base.toolTimeoutMs,
 		systemPrompt: overrides.systemPrompt ?? base.systemPrompt,
 	};
 }
@@ -2580,6 +2697,8 @@ export function validateAgentOverrides(raw: any): string | undefined {
 		}
 	}
 	if (raw.maxTurns !== undefined && !(Number.isSafeInteger(raw.maxTurns) && raw.maxTurns > 0)) return "maxTurns must be a positive integer";
+	if (raw.maxDurationMs !== undefined && !(Number.isSafeInteger(raw.maxDurationMs) && raw.maxDurationMs > 0)) return "maxDurationMs must be a positive integer";
+	if (raw.toolTimeoutMs !== undefined && !(Number.isSafeInteger(raw.toolTimeoutMs) && raw.toolTimeoutMs > 0)) return "toolTimeoutMs must be a positive integer";
 	if (raw.systemPrompt !== undefined && (typeof raw.systemPrompt !== "string" || !raw.systemPrompt.trim())) return "systemPrompt must be a non-empty string";
 	return undefined;
 }
@@ -2592,6 +2711,8 @@ export function agentOverridesFromTask(task: any): AgentOverrides {
 	if (Array.isArray(task?.tools)) out.tools = task.tools;
 	if (Array.isArray(task?.blockTools)) out.blockTools = task.blockTools;
 	if (Number.isSafeInteger(task?.maxTurns)) out.maxTurns = task.maxTurns;
+	if (Number.isSafeInteger(task?.maxDurationMs)) out.maxDurationMs = task.maxDurationMs;
+	if (Number.isSafeInteger(task?.toolTimeoutMs)) out.toolTimeoutMs = task.toolTimeoutMs;
 	if (typeof task?.systemPrompt === "string") out.systemPrompt = task.systemPrompt;
 	return out;
 }
@@ -2630,6 +2751,8 @@ const agentOverrideProperties = {
 	tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool allowlist for this dispatch, replacing the agent's frontmatter tools." })),
 	blockTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool matchers blocked for this dispatch, additive with the global childBlockedTools floor." })),
 	maxTurns: Type.Optional(Type.Integer({ minimum: 1, description: "Turn budget for this dispatch." })),
+	maxDurationMs: Type.Optional(Type.Integer({ minimum: 1, description: "Hard wall-clock cap in milliseconds for this dispatch (overrides the agent's frontmatter and orchestrator.json maxDurationMs)." })),
+	toolTimeoutMs: Type.Optional(Type.Integer({ minimum: 1, description: "Single-tool open-time cap in milliseconds for this dispatch (overrides the agent's frontmatter and orchestrator.json toolTimeoutMs)." })),
 	systemPrompt: Type.Optional(Type.String({ minLength: 1, description: "System prompt for this dispatch, REPLACING the agent's body. Keep the role rules you still need; the fleet name and description are unchanged." })),
 };
 
@@ -3294,7 +3417,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 			const tasks: Array<{ agent: string; task: string; cwd?: string; room?: string } & AgentOverrides> = hasChain ? params.chain : hasTasks ? params.tasks : [{
 				agent: params.agent, task: params.task, cwd: params.cwd, room: params.room,
 				model: params.model, thinking: params.thinking, tools: params.tools,
-				blockTools: params.blockTools, maxTurns: params.maxTurns, systemPrompt: params.systemPrompt,
+				blockTools: params.blockTools, maxTurns: params.maxTurns, maxDurationMs: params.maxDurationMs, toolTimeoutMs: params.toolTimeoutMs, systemPrompt: params.systemPrompt,
 			}];
 			if (tasks.some((t) => !t || typeof t.agent !== "string" || typeof t.task !== "string" || !t.agent || !t.task || (t.cwd !== undefined && typeof t.cwd !== "string"))) return error("Each task requires nonempty agent and task strings, and an optional string cwd.", mode);
 			const unknown = [...new Set(tasks.map((t) => t.agent))].filter((name) => !agents.some((a) => a.name === name));

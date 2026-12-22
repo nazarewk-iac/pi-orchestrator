@@ -18,6 +18,7 @@ import { createFleetPanel, renderFleetPanel } from "../src/fleet-panel.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import { collectTouchedFiles, fleetKey, formatTouchedFiles, isToolTurn, nextFleetRunId, parallelProgress, runStatus, taskStatus, type SingleResult } from "../src/delegate.ts";
 import { buildChildSpawnArgs, expandBlockedToolsToNames, passThroughMatchers, resolveChildExcludeTools, resolveThinkingLevel, stableSessionId } from "../src/delegate.ts";
+import { agentOverridesFromTask, applyAgentOverrides, validateAgentOverrides } from "../src/delegate.ts";
 
 // Provider-neutral model placeholders and OS-native synthetic paths — the
 // tests must not depend on any concrete model registry or drive letters.
@@ -1968,6 +1969,33 @@ test("inline overlays apply per parallel task, not to the whole batch", async ()
 	assert.equal(h.calls[1].agentConfig.systemPrompt, "Specialist.");
 });
 
+test("inline overlays change maxDurationMs and toolTimeoutMs for one dispatch", async () => {
+	const h = dispatchHarness();
+	await h.execute({ agent: "scout", task: "capped", maxDurationMs: 120000, toolTimeoutMs: 30000 });
+	const call = h.calls[0];
+	assert.equal(call.agentConfig.maxDurationMs, 120000);
+	assert.equal(call.agentConfig.toolTimeoutMs, 30000);
+});
+
+test("override helpers apply, validate and extract maxDurationMs/toolTimeoutMs", () => {
+	const base = { name: "scout", description: "d", source: "builtin", systemPrompt: "p", filePath: "builtin:scout", maxDurationMs: 1000, toolTimeoutMs: 500 };
+	const merged = applyAgentOverrides(base as any, { maxDurationMs: 2000, toolTimeoutMs: 250 });
+	assert.equal(merged.maxDurationMs, 2000);
+	assert.equal(merged.toolTimeoutMs, 250);
+	const kept = applyAgentOverrides(base as any, {});
+	assert.equal(kept.maxDurationMs, 1000);
+	assert.equal(kept.toolTimeoutMs, 500);
+	assert.equal(validateAgentOverrides({ maxDurationMs: 1, toolTimeoutMs: 1 }), undefined);
+	assert.match(validateAgentOverrides({ maxDurationMs: 0 }) ?? "", /maxDurationMs/);
+	assert.match(validateAgentOverrides({ maxDurationMs: 1.5 }) ?? "", /maxDurationMs/);
+	assert.match(validateAgentOverrides({ toolTimeoutMs: 0 }) ?? "", /toolTimeoutMs/);
+	assert.match(validateAgentOverrides({ toolTimeoutMs: "10" }) ?? "", /toolTimeoutMs/);
+	const fromTask = agentOverridesFromTask({ maxDurationMs: 60000, toolTimeoutMs: 5000 });
+	assert.equal(fromTask.maxDurationMs, 60000);
+	assert.equal(fromTask.toolTimeoutMs, 5000);
+	assert.deepEqual(agentOverridesFromTask({ maxDurationMs: 1.5, toolTimeoutMs: "x" }), {});
+});
+
 test("invalid inline overrides are rejected before admission", async () => {
 	const h = dispatchHarness();
 	for (const bad of [
@@ -1975,6 +2003,8 @@ test("invalid inline overrides are rejected before admission", async () => {
 		{ model: "" },
 		{ tools: [] },
 		{ maxTurns: 0 },
+		{ maxDurationMs: 0 },
+		{ toolTimeoutMs: -1 },
 		{ systemPrompt: "   " },
 	]) {
 		const out = await h.execute({ agent: "scout", task: "x", ...bad });
