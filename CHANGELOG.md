@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Steer provenance**: parent steering is tagged `[parent agent steer]` and peer messages `[peer suggestion from <agent> (run N)]`. The child prompt now tells it these are another agent's proposals, not the user's instructions; it must restate the intent, check it against the task and the repo, and refuse a wrong steer with a reason.
 - **Pause at guards instead of hard-killing**: `pauseOnGuards` (default `repetition-loop` and `turn-budget-exhausted`) pauses a child at those guards, releases its concurrency slot, and asks the parent to `delegate({action:"resume", runId, extraTurns?, extraMs?})`, steer then resume, or cancel; `pauseExpiryMs` (default 900000) bounds how long a paused child is held before it is killed with `paused-expired`.
 
+### Removed
+
+- Removed the Herdr delegate backend: every subagent now runs over RPC. The `delegateBackend` config key and the `PI_ORCHESTRATOR_DELEGATE_BACKEND` environment override are gone; an old `orchestrator.jsonc` that still sets them loads fine and ignores the key. RPC failure diagnostics now carry the child's last stdout lines.
+
 ## [0.11.0] - 2026-10-26
 
 ### Added

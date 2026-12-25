@@ -195,26 +195,6 @@ See [dispatch modes and examples](usage.md#dispatch-modes) for tool calls.
 - The per-call `async` parameter always overrides this default; chains are always blocking regardless.
 - The delegate tool description and the policy text are generated from this value, so the model's instructions always match the configured behavior.
 
-## Delegate backend (Herdr panes)
-
-`delegateBackend` chooses where a subagent runs:
-
-```jsonc
-{
-  "delegateBackend": "auto" // "auto" | "herdr" | "rpc"; default "auto"
-}
-```
-
-- **`auto` (default):** inside a Herdr-managed pane (`HERDR_ENV=1` and `HERDR_PANE_ID`), each dispatch starts a real interactive Pi session in a sibling Herdr pane; outside Herdr it uses the hidden `pi --mode rpc` child process.
-- **`herdr`:** the same pane backend, with the same mandatory RPC fallback outside Herdr.
-- **`rpc`:** always use the hidden RPC child process.
-
-`PI_ORCHESTRATOR_DELEGATE_BACKEND` overrides this setting for one process (`auto`, `herdr`, or `rpc`) and is never persisted. Invalid values fall back to the file value.
-
-The pane backend keeps the same agent definition, model, thinking level, tools, blocked tools, child extensions, system prompt, parent-prompt forwarding, persistent sessions, and p2p settings as the RPC backend. The child writes its final report and usage metadata to a result file (via `PI_ORCHESTRATOR_RESULT_FILE`); the parent reads that file, never the terminal screen. The report is the last assistant message: empty text, `length`, `toolUse`, and `deferred` stop reasons are classified as failed (`no_result`, `length`, `toolUse`), not as a successful completion.
-
-Pane lifecycle: a pane closes when the report is captured, on failure, timeout, cancellation, or parent session shutdown. A child that becomes `blocked` is returned as a `blocked` result and its pane stays open so a human can inspect it (`herdr agent read <name>`) and answer it (`herdr agent send-keys <name> <key>`) or close it (`herdr pane close <pane_id>`). If the parent process is killed abruptly, the Herdr server keeps the pane alive (server-owned by design); close it with `herdr pane close <pane_id>`.
-
 ## Customizing the builtin fleet
 
 Include the fleet shipped with the extension: **scout** (read-only recon), **planner** (read-only planning), **worker** (general-purpose, full tools), **reviewer** (read-only + shell). User and project agents always shadow builtins by name.
@@ -279,11 +259,11 @@ A per-agent frontmatter `maxTurns` overrides this config default; invalid runtim
 
 `toolTimeoutMs` (default `1800000`, thirty minutes) bounds how long a single open tool call may produce no output: an open tool that keeps printing survives, and an open tool silent for this long is terminated and reported as failed with a `tool-timeout` reason, preserving output produced so far. For a genuinely silent long build, pass `toolTimeoutMs` (and `maxDurationMs`) per dispatch: the override is a schema property, spread into `tasks[]` and `chain[]` items, e.g. `toolTimeoutMs: 7500000` for a 2-hour build.
 
-`stallTimeoutMs` (default `600000`, ten minutes) controls the wall-clock stall watchdog. A stall means no progress while no tool call is open: while a tool call is open the run is bounded by `toolTimeoutMs` instead, so long tool work never counts as a stall. A child that makes no progress while no tool call is open for this long is hard-killed and reported as failed with a `stall-timeout` reason, preserving output produced so far. For the RPC backend any line a child writes to stdout counts as progress; the Herdr backend reads the child's progress file, and a child with no progress file still stalls out on silence. There is no disable switch: to effectively disable a limit, set a huge value.
+`stallTimeoutMs` (default `600000`, ten minutes) controls the wall-clock stall watchdog. A stall means no progress while no tool call is open: while a tool call is open the run is bounded by `toolTimeoutMs` instead, so long tool work never counts as a stall. A child that makes no progress while no tool call is open for this long is hard-killed and reported as failed with a `stall-timeout` reason, preserving output produced so far. Any line a child writes to stdout counts as progress. There is no disable switch: to effectively disable a limit, set a huge value.
 
 The repetition guard steers once after 3 consecutive identical tool calls and hard-kills at 5 with a `repetition-loop` reason.
 
-`pauseOnGuards` (default `["repetition-loop", "turn-budget-exhausted"]`) lists the guards that pause a child instead of hard-killing it. At a listed guard the run enters `paused`: its concurrency slot is released, the parent gets a pause notice naming the guard, turn count, and elapsed time, and nothing is killed yet. What happens to the child depends on the backend: the RPC backend freezes it with `SIGSTOP` (the notice says `frozen`, and `SIGCONT` resumes it), while the Herdr backend has no pause verb, so the child keeps running (the notice says it is held and keeps running until you decide). The parent decides with `delegate({action: "resume", runId, extraTurns?, extraMs?})` (more turns and/or wall-clock milliseconds), `delegate({action: "steer", runId, message})` then `resume`, or `delegate({action: "cancel", runId})`. Removing a guard from the list restores its hard kill. A paused child left unresolved is killed after `pauseExpiryMs` (default `900000`, fifteen minutes) with stop reason `paused-expired`; a child that finishes while paused still delivers its normal result.
+`pauseOnGuards` (default `["repetition-loop", "turn-budget-exhausted"]`) lists the guards that pause a child instead of hard-killing it. At a listed guard the run enters `paused`: its concurrency slot is released, the parent gets a pause notice naming the guard, turn count, and elapsed time, and nothing is killed yet. The child is frozen with `SIGSTOP` (the notice says `frozen`, and `SIGCONT` resumes it). The parent decides with `delegate({action: "resume", runId, extraTurns?, extraMs?})` (more turns and/or wall-clock milliseconds), `delegate({action: "steer", runId, message})` then `resume`, or `delegate({action: "cancel", runId})`. Removing a guard from the list restores its hard kill. A paused child left unresolved is killed after `pauseExpiryMs` (default `900000`, fifteen minutes) with stop reason `paused-expired`; a child that finishes while paused still delivers its normal result.
 
 `delegate({action: "resume", runId, extraTurns?, extraMs?})` resumes a paused run: `extraTurns` raises the turn-budget threshold and `extraMs` raises the lifespan deadline. A resume that grants neither `extraTurns` nor `extraMs` is rejected (`resume requires extraTurns or extraMs`), and it errors on any run that is not paused. Paused time is not charged: the lifespan deadline moves by the paused duration, and turns the child burned while paused are forgiven, so a resumed run does not re-pause on the stale count — the guard fires again only after progress past the turn count at which it paused. In async mode the pause notice is delivered as a message (`triggerTurn: true`); in blocking mode (`async: false`) the delegate call returns the paused result directly so the parent gets a turn, and the final result is pushed after the resume. Chain and parallel blocking dispatches surface the same pause notice (guard, run id, resume/cancel hint) instead of an empty body or `failed (paused)`.
 
