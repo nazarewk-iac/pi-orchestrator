@@ -3398,6 +3398,10 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 		canDeliver: () => sessionContext?.isIdle?.() === true,
 		deliver: (delivery) => {
 			if (typeof pi.sendMessage !== "function") throw new Error("Host Result sender unavailable.");
+			// Interrupted turn: queue the result until the user resumes. `nextTurn` keeps the
+			// message in pi's pending queue and injects it at the start of the next run without
+			// triggering one; the normal followUp path would inject into the aborted conversation.
+			if (interrupted) return pi.sendMessage(resultMessage(delivery), { deliverAs: "nextTurn" });
 			const returned = pi.sendMessage(resultMessage(delivery), { triggerTurn: true, deliverAs: "followUp" });
 			scheduleReceiptCheck(sessionContext);
 			return returned;
@@ -3498,6 +3502,8 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 		sessionContext = ctx;
 		confirmReceipts(ctx);
 		if (event.outcome !== "completed") return;
+		// After a user interrupt the results belong to the next user turn, not to this boundary.
+		if (interrupted) return;
 		const drafts = watcher.offer().map((delivery) => ({ type: "custom_message", ...resultMessage(delivery) }));
 		if (drafts.length) return { entries: [...event.entries, ...drafts], continue: true };
 	});
@@ -3670,7 +3676,11 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 	//    extension that gets no answer must not offer fleet targets.
 	// A hold expires after 5 s, so a stale hold cannot silently spare a later ESC.
 	let fleetHoldAt = 0;
-	pi.events?.on?.("kdn:fleet-hold", () => { fleetHoldAt = Date.now(); });
+	// Set on a user interrupt, cleared on the next user message. While set, settled results
+	// are queued through pi's `nextTurn` delivery instead of being injected into the aborted
+	// conversation (`pi-orchestrator-interrupt-queue.patch`).
+	let interrupted = false;
+	pi.events?.on?.("kdn:fleet-hold", () => { fleetHoldAt = Date.now(); interrupted = true; });
 	pi.events?.on?.("kdn:fleet-abort", (data: unknown) => {
 		const runId = (data as { runId?: unknown } | undefined)?.runId;
 		if (typeof runId === "number") watcher.cancel(runId);
@@ -3691,11 +3701,17 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 		const messages: any[] = event?.messages ?? [];
 		const last = messages[messages.length - 1];
 		if (last?.role === "assistant" && last?.stopReason === "aborted") {
+			interrupted = true;
 			const hold = Date.now() - fleetHoldAt < 5_000;
 			fleetHoldAt = 0;
 			if (!hold) { sessionEpoch++; watcher.abortAll(); }
 		}
 		else scheduleReceiptCheck(ctx);
+	});
+	pi.on?.("before_agent_start", (event: any) => {
+		if (event?.messageType !== "user") return;
+		interrupted = false;
+		watcher.flush?.();
 	});
 
 	pi.registerTool({
