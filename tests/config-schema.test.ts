@@ -30,6 +30,7 @@ test("published JSON schema describes defaults and validates editable values wit
 	}
 	assert.match(schema.properties.maxQueuedRuns.description, /0 disables/);
 	assert.equal(schema.properties.stallTimeoutMs.default, 600000);
+	assert.equal("delegateBackend" in schema.properties, false, "the removed backend option is gone from the schema");
 	const empty = {};
 	assert.equal(Check(schema, empty), true);
 	assert.deepEqual(empty, {}, "validation must not populate document defaults");
@@ -44,7 +45,6 @@ test("published JSON schema describes defaults and validates editable values wit
 		{ modelOverrides: { "custom-agent": "openrouter/model", "custom\nagent": "provider/model" } },
 		{ builtinFleet: { "custom\nagent": { thinking: "high", hidden: false } } },
 		{ maxTurns: 1, stallTimeoutMs: 0.5, async: false },
-		{ delegateBackend: "auto" }, { delegateBackend: "herdr" }, { delegateBackend: "rpc" },
 		{ maxConcurrency: 1, maxQueuedRuns: 0 },
 		{ maxConcurrency: 100_000, maxQueuedRuns: 100_000 },
 		{ maxConcurrency: Number.MAX_SAFE_INTEGER, maxQueuedRuns: Number.MAX_SAFE_INTEGER },
@@ -60,7 +60,6 @@ test("published JSON schema describes defaults and validates editable values wit
 		{ maxConcurrency: Number.MAX_SAFE_INTEGER + 1 }, { maxQueuedRuns: Number.MAX_SAFE_INTEGER + 1 },
 		{ stallTimeoutMs: 0 }, { stallTimeoutMs: -1 }, { stallTimeoutMs: "600" },
 		{ enabled: "yes" }, { async: "false" }, { forwardParentPrompt: null }, { childSessions: 1 },
-		{ delegateBackend: "local" }, { delegateBackend: true },
 		{ keepTools: [" "] }, { childBlockedTools: [42] }, { childExtensions: [""] },
 		{ keepToolOverrides: [] }, { keepToolOverrides: { foo: true } },
 		{ keepToolOverrides: { foo: "allow" } }, { keepToolOverrides: { " ": "blocked" } },

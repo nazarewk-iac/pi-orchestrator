@@ -246,7 +246,6 @@ test("loadConfig: missing file yields full defaults", () => {
 			pauseExpiryMs: 900000,
 			childSessions: true,
 			async: true,
-			delegateBackend: "auto",
 			p2p: false,
 			p2pMaxMessages: 20,
 		});
@@ -1028,41 +1027,13 @@ test("toolIsKept: ext: matcher matches whole owning package", () => {
 	assert.equal(toolIsKept(t, ["ext:pi-hindsight"]), false);
 });
 
-// ── delegateBackend: config value + per-process env override ────────────────
+// ── removed delegateBackend key: an old config file still loads ─────────────
 
-function withDelegateBackendEnv(value: string | undefined, fn: () => void): void {
-	const prev = process.env.PI_ORCHESTRATOR_DELEGATE_BACKEND;
-	if (value === undefined) delete process.env.PI_ORCHESTRATOR_DELEGATE_BACKEND;
-	else process.env.PI_ORCHESTRATOR_DELEGATE_BACKEND = value;
-	try {
-		fn();
-	} finally {
-		if (prev === undefined) delete process.env.PI_ORCHESTRATOR_DELEGATE_BACKEND;
-		else process.env.PI_ORCHESTRATOR_DELEGATE_BACKEND = prev;
-	}
-}
-
-test("loadConfig: delegateBackend defaults to auto and accepts only the three backends", () => {
-	withConfigFile({}, () => assert.equal(loadConfig().delegateBackend, "auto"));
-	for (const value of ["auto", "herdr", "rpc"]) {
-		withConfigFile({ delegateBackend: value }, () => assert.equal(loadConfig().delegateBackend, value));
-	}
-	for (const bad of ["local", "HERDR", true, null, [], {}, 1]) {
-		withConfigFile({ enabled: false, delegateBackend: bad }, () => {
-			const config = loadConfig();
-			assert.equal(config.delegateBackend, "auto", `delegateBackend=${JSON.stringify(bad)}`);
-			assert.equal(config.enabled, false, "invalid delegateBackend must not reset other settings");
-		});
-	}
-});
-
-test("loadConfig: PI_ORCHESTRATOR_DELEGATE_BACKEND wins over the file and ignores invalid values", () => {
-	withConfigFile({ delegateBackend: "rpc" }, () => {
-		withDelegateBackendEnv("herdr", () => assert.equal(loadConfig().delegateBackend, "herdr"));
-		withDelegateBackendEnv("auto", () => assert.equal(loadConfig().delegateBackend, "auto"));
-		withDelegateBackendEnv(undefined, () => assert.equal(loadConfig().delegateBackend, "rpc"));
-		for (const bad of ["local", "HERDR", ""]) {
-			withDelegateBackendEnv(bad, () => assert.equal(loadConfig().delegateBackend, "rpc", `env=${JSON.stringify(bad)}`));
-		}
+test("loadConfig: a stale delegateBackend key is ignored and other settings still load", () => {
+	withConfigFile({ enabled: false, maxTurns: 7, delegateBackend: "herdr" }, () => {
+		const config = loadConfig();
+		assert.equal(config.enabled, false);
+		assert.equal(config.maxTurns, 7);
+		assert.equal("delegateBackend" in config, false, "the removed key is not carried into the loaded config");
 	});
 });

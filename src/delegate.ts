@@ -26,8 +26,7 @@
  *   - Normal paths: abort signal (Esc) and session_shutdown kill children.
  */
 
-import { spawn, execFile, type ChildProcess } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn, type ChildProcess } from "node:child_process";
 import {
 	createRunUsageArtifacts,
 	SUBAGENT_COMPLETE_CHANNEL,
@@ -1209,7 +1208,7 @@ export interface RunSingleAgentOptions {
 	pause?: (reason: PauseReason) => Promise<PauseOutcome>;
 	/** Guards that pause instead of hard-killing (orchestrator.json pauseOnGuards). */
 	pauseOnGuards?: string[];
-	/** Run id from the live-session watcher, used for Herdr pane/agent naming. */
+	/** Run id from the live-session watcher. */
 	runId?: number;
 }
 
@@ -1443,6 +1442,31 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			currentTool = oldest ? oldest.name : null;
 			currentToolStartedAt = oldest ? oldest.startedAt : 0;
 		};
+		// Diagnostic tail: keep the last stdout JSONL lines so a silent or stuck
+		// child still leaves a legible trace in stderr when a watchdog kills it.
+		// Bounded to DIAGNOSTIC_TAIL_LINES lines and DIAGNOSTIC_TAIL_MAX_BYTES bytes.
+		const DIAGNOSTIC_TAIL_LINES = 40;
+		const DIAGNOSTIC_TAIL_MAX_BYTES = 4096;
+		const stdoutTail: string[] = [];
+		let diagnosticTailAppended = false;
+		const appendStdoutTail = (line: string) => {
+			stdoutTail.push(line);
+			if (stdoutTail.length > DIAGNOSTIC_TAIL_LINES) stdoutTail.shift();
+			let bytes = 0;
+			for (const entry of stdoutTail) bytes += entry.length + 1;
+			while (stdoutTail.length > 1 && bytes > DIAGNOSTIC_TAIL_MAX_BYTES) {
+				const dropped = stdoutTail.shift()!;
+				bytes -= dropped.length + 1;
+			}
+		};
+		const appendDiagnosticTail = () => {
+			if (diagnosticTailAppended) return;
+			diagnosticTailAppended = true;
+			let tail = stdoutTail.join("\n").trim();
+			if (!tail) return;
+			if (tail.length > DIAGNOSTIC_TAIL_MAX_BYTES) tail = tail.slice(-DIAGNOSTIC_TAIL_MAX_BYTES);
+			currentResult.stderr += currentResult.stderr ? `${NL}${tail}` : tail;
+		};
 		let effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
 		const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 		let stallTimer: NodeJS.Timeout | undefined;
@@ -1534,7 +1558,6 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					guard,
 					turns: currentResult.usage.turns,
 					elapsedMs: pausedAt - startedAt,
-					frozen: true,
 				};
 				void (async () => {
 					let outcome: PauseOutcome = { expired: true };
@@ -1572,6 +1595,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					currentResult.stopReason = "repetition-loop";
 					currentResult.errorMessage = `Repetition loop: killed after ${repeatCount} identical tool calls (turn ${turns}). Captured output up to this point is preserved.`;
 					currentResult.completedNormally = false;
+					appendDiagnosticTail();
 				}
 				killChild();
 			};
@@ -1610,6 +1634,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					currentResult.stopReason = "lifespan-exceeded";
 					currentResult.errorMessage = message;
 					currentResult.completedNormally = false;
+					appendDiagnosticTail();
 					killChild();
 					return;
 				}
@@ -1621,6 +1646,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 						`Tool timeout: tool ${currentTool} produced no output for ${silentFor}s ` +
 						`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
 					currentResult.completedNormally = false;
+					appendDiagnosticTail();
 					killChild();
 					return;
 				}
@@ -1631,6 +1657,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 						`Stall timeout: no progress for ${Math.round(stallTimeoutMs / 1000)}s ` +
 						`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
 					currentResult.completedNormally = false;
+					appendDiagnosticTail();
 					killChild();
 					return;
 				}
@@ -1657,6 +1684,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				// deltas, tool events, even unparseable noise (ADR-0006).
 				lastEventAt = Date.now();
 				if (!line.trim()) return;
+				appendStdoutTail(line);
 				let event: any;
 				try {
 					event = JSON.parse(line);
@@ -1824,6 +1852,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				rpcWaiters.flush();
 				if (!settled && !currentResult.errorMessage) {
 					currentResult.errorMessage = `pi child closed before agent_settled (code ${code}, signal ${childSignal})`;
+					appendDiagnosticTail();
 				}
 				resolveExit(code ?? (currentResult.completedNormally ? 0 : 1));
 			});
@@ -1973,1024 +2002,6 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 	}
 }
 
-
-// ── Herdr pane backend (ADR-0024) ────────────────────────────────────────────
-
-export type DelegateBackend = "auto" | "herdr" | "rpc";
-
-/** Resolve the configured backend for this process. Herdr only exists inside a
- *  Herdr-managed pane; outside one the RPC runner is the safe fallback, even
- *  when the config names `herdr` or `auto`. `PI_ORCHESTRATOR_DELEGATE_BACKEND`
- *  wins over the file (tests and one-off sessions). */
-export function resolveDelegateBackend(
-	configured: DelegateBackend | undefined = "auto",
-	env: NodeJS.ProcessEnv = process.env,
-): "herdr" | "rpc" {
-	const raw = env.PI_ORCHESTRATOR_DELEGATE_BACKEND?.trim();
-	const value: DelegateBackend =
-		raw === "auto" || raw === "herdr" || raw === "rpc" ? raw : configured ?? "auto";
-	if (value === "rpc") return "rpc";
-	if (env.HERDR_ENV === "1" && env.HERDR_PANE_ID) return "herdr";
-	return "rpc";
-}
-
-export class HerdrCommandError extends Error {
-	code?: string;
-	constructor(message: string, code?: string) {
-		super(message);
-		this.name = "HerdrCommandError";
-		this.code = code;
-	}
-}
-
-const execFileAsync = promisify(execFile) as unknown as (
-	file: string,
-	args: string[],
-	options: Record<string, unknown>,
-) => Promise<{ stdout: string; stderr: string }>;
-
-function herdrExecutable(): string {
-	return process.env.PI_ORCHESTRATOR_HERDR_BIN?.trim() || "herdr";
-}
-
-function herdrErrorMessage(value: string): { message: string; code?: string } {
-	let message = value.trim();
-	let code: string | undefined;
-	try {
-		const parsed = JSON.parse(value);
-		const error = parsed?.error ?? parsed;
-		if (error && typeof error === "object") {
-			if (typeof error.message === "string") message = error.message;
-			if (typeof error.code === "string") code = error.code;
-		}
-	} catch {
-		/* raw CLI text */
-	}
-	return { message, code };
-}
-
-async function runHerdrCommand(
-	args: string[],
-	opts: { timeoutMs?: number; cwd?: string; raw?: boolean } = {},
-): Promise<any> {
-	const timeout = opts.timeoutMs ?? 60_000;
-	let stdout = "";
-	let stderr = "";
-	try {
-		const result = await execFileAsync(herdrExecutable(), args, {
-			cwd: opts.cwd,
-			timeout,
-			maxBuffer: 16 * 1024 * 1024,
-			encoding: "utf8",
-			env: process.env,
-		});
-		stdout = result.stdout ?? "";
-		stderr = result.stderr ?? "";
-	} catch (error: any) {
-		stdout = typeof error?.stdout === "string" ? error.stdout : "";
-		stderr = typeof error?.stderr === "string" ? error.stderr : "";
-		if (error?.code === "ENOENT") {
-			throw new HerdrCommandError(`herdr executable not found (${herdrExecutable()})`, "not_found");
-		}
-		const detail = herdrErrorMessage((stderr || stdout || error?.message || String(error)).toString());
-		throw new HerdrCommandError(detail.message, detail.code ?? (error?.killed ? "timeout" : undefined));
-	}
-	if (opts.raw) return stdout;
-	const text = stdout.trim();
-	if (!text) return undefined;
-	let parsed: any;
-	try {
-		parsed = JSON.parse(text);
-	} catch {
-		return stdout;
-	}
-	if (parsed && typeof parsed === "object" && parsed.error) {
-		const detail = herdrErrorMessage(text);
-		throw new HerdrCommandError(detail.message, detail.code);
-	}
-	return parsed?.result ?? parsed;
-}
-
-async function herdrPaneSplit(parentPaneId: string, cwd: string, env: Record<string, string>): Promise<string> {
-	const args = ["pane", "split", "--pane", parentPaneId, "--direction", "right", "--cwd", cwd, "--no-focus"];
-	for (const [key, value] of Object.entries(env)) args.push("--env", `${key}=${value}`);
-	const result = await runHerdrCommand(args, { timeoutMs: 15_000 });
-	const paneId = result?.pane?.pane_id;
-	if (typeof paneId !== "string" || !paneId) {
-		throw new HerdrCommandError("herdr pane split returned no pane id", "bad_response");
-	}
-	return paneId;
-}
-
-async function herdrAgentStart(
-	name: string,
-	paneId: string,
-	piArgs: string[],
-	timeoutMs: number,
-): Promise<any> {
-	const clamped = Math.min(300_000, Math.max(1_000, timeoutMs));
-	// A freshly split pane can take longer than Herdr's own 2 s CLI retry window to
-	// finish spawning its shell under load, so retry the busy/unavailable response
-	// here for the caller's start budget instead of failing the whole run.
-	const deadline = Date.now() + Math.max(15_000, clamped);
-	let lastError: unknown;
-	for (;;) {
-		try {
-			const result = await runHerdrCommand(
-				["agent", "start", name, "--kind", "pi", "--pane", paneId, "--timeout", String(clamped), "--", ...piArgs],
-				{ timeoutMs: clamped + 10_000 },
-			);
-			const agent = result?.agent ?? result;
-			if (!agent || typeof agent !== "object") {
-				throw new HerdrCommandError("herdr agent start returned no agent", "bad_response");
-			}
-			return agent;
-		} catch (error) {
-			lastError = error;
-			const code = (error as HerdrCommandError)?.code;
-			const message = (error as Error)?.message ?? String(error);
-			const retryable =
-				code === "agent_pane_busy" ||
-				code === "agent_pane_unavailable" ||
-				/not an available shell/i.test(message);
-			if (!retryable || Date.now() >= deadline) throw error;
-			await sleep(250);
-		}
-	}
-}
-
-async function herdrAgentPrompt(name: string, text: string): Promise<any> {
-	return runHerdrCommand(["agent", "prompt", name, text], { timeoutMs: 15_000 });
-}
-
-async function herdrAgentGet(name: string): Promise<any> {
-	const result = await runHerdrCommand(["agent", "get", name], { timeoutMs: 5_000 });
-	return result?.agent ?? result;
-}
-
-async function herdrAgentWait(name: string, timeoutMs: number): Promise<any> {
-	const clamped = Math.max(100, Math.min(60_000, timeoutMs));
-	const result = await runHerdrCommand(
-		[
-			"agent",
-			"wait",
-			name,
-			"--until",
-			"idle",
-			"--until",
-			"done",
-			"--until",
-			"blocked",
-			"--timeout",
-			String(clamped),
-		],
-		{ timeoutMs: clamped + 5_000 },
-	);
-	return result?.agent ?? result;
-}
-
-async function herdrAgentRead(name: string, lines = 40): Promise<string> {
-	const result = await runHerdrCommand(
-		["agent", "read", name, "--source", "recent-unwrapped", "--lines", String(lines)],
-		{ timeoutMs: 5_000, raw: true },
-	);
-	return typeof result === "string" ? result : "";
-}
-
-async function herdrPaneClose(paneId: string): Promise<void> {
-	await runHerdrCommand(["pane", "close", paneId], { timeoutMs: 5_000 });
-}
-
-/** Herdr agent names are `[a-z][a-z0-9_-]{0,31}` and unique among live agents. */
-export function herdrAgentName(agentName: string, runId?: number): string {
-	const suffix = runId !== undefined ? `-${runId}` : "";
-	const prefix = "orch-";
-	const maxBase = Math.max(1, 32 - prefix.length - suffix.length);
-	const base =
-		agentName
-			.toLowerCase()
-			.replace(/[^a-z0-9_-]+/g, "-")
-			.replace(/^-+|-+$/g, "")
-			.slice(0, maxBase) || "worker";
-	return `${prefix}${base}${suffix}`;
-}
-
-function herdrPiHookPath(): string | undefined {
-	const explicit = process.env.PI_ORCHESTRATOR_HERDR_HOOK?.trim();
-	if (explicit) return explicit;
-	const candidate = path.join(os.homedir(), ".pi", "agent", "extensions", "herdr-agent-state.ts");
-	try {
-		if (fs.existsSync(candidate)) return candidate;
-	} catch {
-		/* no hook available */
-	}
-	return undefined;
-}
-
-function zeroUsageStats(): UsageStats {
-	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0, toolTurns: 0 };
-}
-
-export interface HerdrChildResult {
-	text: string;
-	aborted: boolean;
-	stopReason?: string;
-	errorMessage?: string;
-	sessionId?: string;
-	sessionFile?: string;
-	model?: string;
-	usage: UsageStats;
-	turns: number;
-	toolTurns: number;
-}
-
-function numeric(value: unknown): number {
-	return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-/** Read the child's result file. `result.json` is the contract; `result.md` is
- *  the human-readable fallback; a plain JSON/text file is accepted too. */
-export function parseHerdrResultFile(resultFile: string): HerdrChildResult | undefined {
-	const mdPath = resultFile.endsWith(".json") ? resultFile.replace(/\.json$/, ".md") : `${resultFile}.md`;
-	let raw: string | undefined;
-	try {
-		raw = fs.readFileSync(resultFile, "utf-8");
-	} catch {
-		raw = undefined;
-	}
-	if (raw !== undefined) {
-		try {
-			const data = JSON.parse(raw);
-			if (data && typeof data === "object" && typeof data.text === "string") {
-				const usage = data.usage ?? {};
-				const turns = numeric(data.turns ?? usage.turns);
-				const toolTurns = numeric(data.toolTurns ?? usage.toolTurns);
-				return {
-					text: data.text,
-					aborted: data.aborted === true,
-					stopReason: typeof data.stopReason === "string" ? data.stopReason : undefined,
-					errorMessage: typeof data.errorMessage === "string" ? data.errorMessage : undefined,
-					sessionId: typeof data.sessionId === "string" ? data.sessionId : undefined,
-					sessionFile: typeof data.sessionFile === "string" ? data.sessionFile : undefined,
-					model: typeof data.model === "string" ? data.model : undefined,
-					usage: {
-						input: numeric(usage.input),
-						output: numeric(usage.output),
-						cacheRead: numeric(usage.cacheRead),
-						cacheWrite: numeric(usage.cacheWrite),
-						cost: numeric(usage.cost),
-						contextTokens: numeric(usage.contextTokens),
-						turns,
-						toolTurns,
-					},
-					turns,
-					toolTurns,
-				};
-			}
-		} catch {
-			/* fall through to markdown/raw */
-		}
-		try {
-			const md = fs.readFileSync(mdPath, "utf-8");
-			return { text: md, aborted: false, usage: zeroUsageStats(), turns: 0, toolTurns: 0 };
-		} catch {
-			return { text: raw, aborted: false, usage: zeroUsageStats(), turns: 0, toolTurns: 0 };
-		}
-	}
-	try {
-		const md = fs.readFileSync(mdPath, "utf-8");
-		return { text: md, aborted: false, usage: zeroUsageStats(), turns: 0, toolTurns: 0 };
-	} catch {
-		return undefined;
-	}
-}
-
-function sleep(ms: number): Promise<void> {
-	return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** One subagent run in a visible Herdr pane. The child is a real interactive Pi
- *  session; it writes its final report to PI_ORCHESTRATOR_RESULT_FILE (via the
- *  child-side writer in index.ts). The pane closes after the report is captured;
- *  a `blocked` pane stays open for the human to answer. */
-export async function runSingleAgentHerdr(opts: RunSingleAgentOptions): Promise<SingleResult> {
-	const {
-		defaultCwd,
-		dispatchDefaults,
-		agents,
-		agentName,
-		task,
-		maxTurns,
-		stallTimeoutMs,
-		maxDurationMs,
-		toolTimeoutMs,
-		blockedTools,
-		extensions,
-		parentPrompt,
-		getAllTools,
-		cwd,
-		step,
-		signal,
-		onUpdate,
-		makeDetails,
-		onProgress,
-		sessionOpts,
-		resumeSession,
-		p2p,
-		registerKill,
-		registerSteer,
-		onSession,
-		pause,
-		pauseOnGuards,
-	} = opts;
-	let effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
-	const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
-	const agent = opts.agentConfig ?? agents.find((a) => a.name === agentName);
-	if (!agent) {
-		const available = agents.map((a) => `"${a.name}"`).join(", ") || "none";
-		return {
-			agent: agentName,
-			agentSource: "unknown",
-			task,
-			exitCode: 1,
-			completedNormally: false,
-			messages: [],
-			stderr: `Unknown agent: "${agentName}". Available agents: ${available}. Call delegate({action: "list"}) for fleet details.`,
-			usage: zeroUsageStats(),
-			step,
-		};
-	}
-
-	const model = agent.model ?? dispatchDefaults.model;
-	const persistSessions = sessionOpts.persist || !!resumeSession;
-	const sessionDir = sessionOpts.parentSessionFile ? path.dirname(sessionOpts.parentSessionFile) : undefined;
-	const minimal = useMinimalChildContext(agent.name, model, cwd ?? defaultCwd);
-	const extraExtensions = p2p ? [orchestratorEntryPath()].filter((ext) => !extensions.includes(ext)) : [];
-	const childTools = p2p && agent.tools && !agent.tools.includes("talk") ? [...agent.tools, "talk"] : agent.tools;
-	const args = buildChildSpawnArgs({
-		model,
-		minimal,
-		sessionId: persistSessions ? undefined : stableSessionId(agent.name, model),
-		thinkingLevel: resolveThinkingLevel(agent, dispatchDefaults),
-		tools: childTools,
-		extensions,
-		extraExtensions,
-		excludeTools: resolveChildExcludeTools(blockedTools, getAllTools()),
-		persistSessions,
-		sessionDir,
-		resumeSession,
-		interactive: true,
-		sessionName: persistSessions
-			? `orch: ${agent.name} — ${truncateWithEllipsis(task.replace(/\s+/g, " "), MAX_TASK_SUMMARY_CHARS)}`
-			: undefined,
-	});
-	if (extensions.length > 0) {
-		const hook = herdrPiHookPath();
-		if (hook) args.push("-e", hook);
-	}
-
-	const currentResult: SingleResult = {
-		agent: agentName,
-		agentSource: agent.source,
-		task,
-		exitCode: 0,
-		completedNormally: false,
-		messages: [],
-		stderr: "",
-		usage: zeroUsageStats(),
-		model,
-		step,
-	};
-	const abortResult = () => {
-		currentResult.completedNormally = false;
-		currentResult.stopReason = "aborted";
-		currentResult.errorMessage = "Subagent was aborted";
-		currentResult.exitCode = 1;
-		return currentResult;
-	};
-
-	let tmpPromptDir: string | null = null;
-	let tmpPromptPath: string | null = null;
-	let tmpParentPromptDir: string | null = null;
-	let parentPromptFilePath: string | undefined;
-	let runDir: string | null = null;
-	let paneId: string | null = null;
-	let herdrName: string | null = null;
-	let closed = false;
-	let settled = false;
-	let closePromise: Promise<void> | undefined;
-	const closePane = (): Promise<void> => {
-		if (!paneId) return Promise.resolve();
-		if (!closePromise) {
-			closed = true;
-			closePromise = herdrPaneClose(paneId).catch(() => {
-				/* the pane may already be gone */
-			});
-		}
-		return closePromise;
-	};
-	const onAbort = () => {
-		void closePane();
-	};
-
-	try {
-		if (signal?.aborted) return abortResult();
-		const parentPaneId = process.env.HERDR_PANE_ID;
-		if (!parentPaneId || process.env.HERDR_ENV !== "1") {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "error";
-			currentResult.errorMessage =
-				"Herdr backend requires a Herdr-managed pane (HERDR_ENV=1 and HERDR_PANE_ID). Run Pi inside Herdr or set delegateBackend to rpc/auto outside Herdr.";
-			return currentResult;
-		}
-
-		const sysPrompt =
-			agent.systemPrompt +
-			(minimal ? `\n\n${CHILD_MINIMAL_RULES}` : "") +
-			`\n\n${CHILD_STEERING_RULES}` +
-			`\n\n${CHILD_SCOPE_RULES}` +
-			(p2p ? `\n\n${CHILD_COLLABORATION_RULES}` : "") +
-			(blockedTools.length
-				? `\n\n# Tool policy\nThese tools are blocked by orchestrator policy and will fail if called: ${blockedTools.join(", ")}. Accomplish the task with the remaining tools.`
-				: "");
-		if (sysPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, sysPrompt);
-			tmpPromptDir = tmp.dir;
-			tmpPromptPath = tmp.filePath;
-			args.push("--append-system-prompt", tmpPromptPath);
-		}
-		if (parentPrompt?.trim() && !minimal) {
-			const tmp = await writePromptToTempFile(`${agent.name}-parent`, parentPrompt);
-			tmpParentPromptDir = tmp.dir;
-			parentPromptFilePath = tmp.filePath;
-		}
-		if (signal?.aborted) return abortResult();
-
-		runDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-orchestrator-herdr-"));
-		const resultFile = path.join(runDir, "result.json");
-		const progressFile = path.join(runDir, "progress.json");
-		const paneEnv: Record<string, string> = {
-			PI_ORCHESTRATOR_CHILD: "1",
-			PI_ORCHESTRATOR_BLOCKED_TOOLS: blockedTools.join(","),
-			PI_ORCHESTRATOR_RESULT_FILE: resultFile,
-			PI_ORCHESTRATOR_PROGRESS_FILE: progressFile,
-			PI_ORCHESTRATOR_AGENT: agent.name,
-		};
-		if (opts.runId !== undefined) paneEnv.PI_ORCHESTRATOR_RUN_ID = String(opts.runId);
-		if (p2p) {
-			paneEnv.PI_ORCHESTRATOR_P2P_SOCKET = p2p.socketPath;
-			paneEnv.PI_ORCHESTRATOR_P2P_TOKEN = p2p.token;
-			paneEnv.PI_ORCHESTRATOR_RUN_ID = String(p2p.runId);
-			if (p2p.room) paneEnv.PI_ORCHESTRATOR_ROOM = p2p.room;
-		}
-		if (parentPromptFilePath) paneEnv.PI_ORCHESTRATOR_PARENT_PROMPT_FILE = parentPromptFilePath;
-
-		const cwdPath = path.resolve(cwd ?? defaultCwd);
-		herdrName = herdrAgentName(agent.name, opts.runId ?? p2p?.runId);
-		try {
-			paneId = await herdrPaneSplit(parentPaneId, cwdPath, paneEnv);
-		} catch (error) {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "error";
-			currentResult.errorMessage = `Herdr pane split failed: ${(error as Error)?.message ?? String(error)}`;
-			return currentResult;
-		}
-		const kill = () => {
-			void closePane();
-		};
-		try {
-			registerKill?.(kill);
-		} catch {
-			await closePane();
-			return abortResult();
-		}
-		signal?.addEventListener("abort", onAbort, { once: true });
-		if (signal?.aborted) {
-			await closePane();
-			return abortResult();
-		}
-
-		let startedAt = Date.now();
-		let lastActivity = startedAt;
-		const startTimeout = Math.min(60_000, Math.max(10_000, stallTimeoutMs));
-		let startedAgent: any;
-		try {
-			startedAgent = await herdrAgentStart(herdrName, paneId, args, startTimeout);
-		} catch (error) {
-			await closePane();
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "error";
-			currentResult.errorMessage = `Herdr failed to start Pi in pane ${paneId}: ${(error as Error)?.message ?? String(error)}`;
-			return currentResult;
-		}
-		const sessionRef = startedAgent?.agent_session;
-		if (sessionRef && typeof sessionRef === "object") {
-			if (sessionRef.kind === "id" && typeof sessionRef.value === "string") {
-				currentResult.sessionId = sessionRef.value;
-				onSession?.({ sessionId: sessionRef.value });
-			}
-			if (sessionRef.kind === "path" && typeof sessionRef.value === "string") {
-				currentResult.sessionFile = sessionRef.value;
-				onSession?.({ sessionFile: sessionRef.value });
-			}
-		}
-		const steer = (message: string): boolean => {
-			if (closed || settled) return false;
-			void herdrAgentPrompt(herdrName!, message).catch(() => {});
-			return true;
-		};
-		try {
-			registerSteer?.(steer);
-		} catch {
-			/* a broken owner hook must not strand the pane */
-		}
-		try {
-			await herdrAgentPrompt(herdrName, `Task: ${task}`);
-		} catch (error) {
-			await closePane();
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "error";
-			currentResult.errorMessage = `Herdr failed to prompt Pi: ${(error as Error)?.message ?? String(error)}`;
-			return currentResult;
-		}
-		try {
-			onUpdate?.({
-				content: [{ type: "text", text: `Running in Herdr pane ${paneId} as ${herdrName}...` }],
-				details: makeDetails([{ ...currentResult, exitCode: -1 }]),
-			});
-		} catch {
-			/* UI callbacks cannot strand a run */
-		}
-
-		const readResult = () => parseHerdrResultFile(resultFile);
-		const startGrace = Math.min(30_000, Math.max(1_000, stallTimeoutMs));
-		let sawActivity = false;
-		while (!sawActivity) {
-			if (signal?.aborted) {
-				await closePane();
-				return abortResult();
-			}
-			if (readResult()) {
-				sawActivity = true;
-				break;
-			}
-			let info: any;
-			try {
-				info = await herdrAgentGet(herdrName);
-			} catch (error) {
-				currentResult.exitCode = 1;
-				currentResult.stopReason = "error";
-				currentResult.errorMessage = `Herdr agent disappeared: ${(error as Error)?.message ?? String(error)}`;
-				await closePane();
-				return currentResult;
-			}
-			const status = info?.agent_status;
-			if (status === "blocked") {
-				settled = true;
-				currentResult.exitCode = 1;
-				currentResult.stopReason = "blocked";
-				currentResult.completedNormally = false;
-				currentResult.errorMessage = `Subagent is blocked in Herdr pane ${paneId} (agent ${herdrName}). Inspect with herdr agent read ${herdrName}, answer with herdr agent send-keys, or close with herdr pane close ${paneId}.`;
-				return currentResult;
-			}
-			if (status === "working") {
-				sawActivity = true;
-				break;
-			}
-			if (Date.now() - startedAt > startGrace) break;
-			await sleep(250);
-		}
-
-		let finalStatus = "";
-		let lastRevision = "";
-		let budgetWarned = false;
-		let repeatWarned = false;
-		let effectiveMaxTurns = maxTurns;
-		// Herdr has no pause verb, so the child KEEPS RUNNING while paused. Freeze
-		// the turn accounting so the turns it burns meanwhile are not charged
-		// against the parent's budget, and a guard needs progress past the last
-		// pause (`lastPauseTurns`, in the effective turn space).
-		let turnBaseline = 0;
-		let lastPauseTurns = -1;
-		let lastProgress: ReturnType<typeof readProgressFile> = null;
-		const pauseGuards = new Set<string>(pauseOnGuards ?? []);
-		const shouldPause = (guard: PauseGuard) => pauseGuards.has(guard) && typeof pause === "function";
-		const pauseAtGuard = async (guard: PauseGuard, turns: number, effectiveTurns: number): Promise<"resumed" | "expired"> => {
-			if (!pause) return "expired";
-			const pausedAt = Date.now();
-			lastPauseTurns = effectiveTurns;
-			let outcome: PauseOutcome = { expired: true };
-			try {
-				outcome = await pause({ guard, turns, elapsedMs: pausedAt - startedAt, frozen: false });
-			} catch {
-				/* a broken pause hook must not strand the child */
-			}
-			if (outcome.expired) return "expired";
-			if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
-				effectiveMaxTurns += Math.floor(outcome.extraTurns);
-			}
-			if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
-				effectiveMaxDurationMs += outcome.extraMs;
-			}
-			// The child kept running while paused: forgive the turns it burned so
-			// extraTurns means what the parent thinks, and move the lifespan
-			// deadline by the paused duration.
-			const rawNow = readProgressFile(progressFile)?.turns;
-			if (typeof rawNow === "number") turnBaseline += Math.max(0, rawNow - turns);
-			startedAt += Date.now() - pausedAt;
-			if (guard === "repetition-loop") repeatWarned = false;
-			else budgetWarned = false;
-			lastActivity = Date.now();
-			return "resumed";
-		};
-		while (true) {
-			if (signal?.aborted) {
-				await closePane();
-				return abortResult();
-			}
-			if (readResult()) {
-				finalStatus = "done";
-				break;
-			}
-			let waitTimedOut = false;
-			try {
-				const info = await herdrAgentWait(herdrName, Math.min(15_000, Math.max(100, stallTimeoutMs)));
-				const status = info?.agent_status;
-				if (status === "blocked") {
-					finalStatus = "blocked";
-					break;
-				}
-				if (status === "idle" || status === "done") {
-					finalStatus = status;
-					break;
-				}
-			} catch (error) {
-				const err = error as HerdrCommandError;
-				if (err?.code === "timeout") {
-					waitTimedOut = true;
-				} else {
-					finalStatus = "failed";
-					currentResult.errorMessage = `Herdr wait failed: ${err?.message ?? String(error)}`;
-					break;
-				}
-			}
-			// Guard checks run on EVERY iteration (timeout or otherwise), not
-			// only when herdrAgentWait times out.
-			const progress = readProgressFile(progressFile);
-			lastProgress = progress;
-			const rawTurns = progress && typeof progress.turns === "number" ? progress.turns : undefined;
-			const effectiveTurns = rawTurns === undefined ? 0 : Math.max(0, rawTurns - turnBaseline);
-			let info: any;
-			try {
-				info = await herdrAgentGet(herdrName);
-			} catch {
-				info = null;
-			}
-			if (info) {
-				const revision = info.revision !== undefined ? String(info.revision) : "";
-				if (revision && revision !== lastRevision) {
-					lastRevision = revision;
-					lastActivity = Date.now();
-				}
-				// Progress-based liveness: when the child writes its
-				// progress file, only real events refresh lastActivity
-				// and an open tool is "in flight", not a stall. Without
-				// a progress file, a working agent counts as active.
-				if (progress) {
-					if (
-						typeof progress.lastEventAt === "number" &&
-						progress.lastEventAt > lastActivity
-					) {
-						lastActivity = progress.lastEventAt;
-					}
-				} else if (info.agent_status === "working") {
-					lastActivity = Date.now();
-				}
-				if (info.agent_status === "blocked") {
-					finalStatus = "blocked";
-					break;
-				}
-				if (info.agent_status === "idle" || info.agent_status === "done") {
-					finalStatus = info.agent_status;
-					break;
-				}
-			}
-			const now = Date.now();
-			// (a) Two-stage turn budget: soft grace steer once at the
-			// budget, pause or hard kill after the grace margin. A guard
-			// needs progress past the last pause.
-			if (progress && rawTurns !== undefined) {
-				if (effectiveTurns >= effectiveMaxTurns && !budgetWarned) {
-					budgetWarned = true;
-					steer("You are near your turn budget. Wrap up now and deliver your final answer.");
-				}
-				if (effectiveTurns >= effectiveMaxTurns + TURN_BUDGET_GRACE && effectiveTurns > lastPauseTurns) {
-					if (shouldPause("turn-budget-exhausted")) {
-						const outcome = await pauseAtGuard("turn-budget-exhausted", rawTurns, effectiveTurns);
-						if (outcome === "expired") {
-							if (signal?.aborted) { await closePane(); return abortResult(); }
-							finalStatus = "paused-expired";
-							break;
-						}
-						continue;
-					}
-					finalStatus = "turn-budget-exhausted";
-					break;
-				}
-			}
-			// (b) Lifespan cap.
-			if (now - startedAt > effectiveMaxDurationMs) {
-				finalStatus = "lifespan-exceeded";
-				break;
-			}
-			// (c) Single-tool no-output cap.
-			if (
-				progress?.currentTool &&
-				now - (progress.lastToolOutputAt ?? progress.currentToolStartedAt ?? 0) > effectiveToolTimeoutMs
-			) {
-				finalStatus = "tool-timeout";
-				break;
-			}
-			// (d) Stall: only when no tool is in flight.
-			if (!progress?.currentTool && now - lastActivity > stallTimeoutMs) {
-				finalStatus = "stall-timeout";
-				break;
-			}
-			// (e) Repetition guard: one-time steer at 3, pause or kill at 5.
-			if (progress && typeof progress.repeatCount === "number") {
-				if (progress.repeatCount >= REPEAT_STEER_COUNT && !repeatWarned) {
-					repeatWarned = true;
-					steer("You already ran this exact call 3 times. Change approach or deliver your final answer now.");
-				}
-				if (progress.repeatCount >= REPEAT_KILL_COUNT && effectiveTurns > lastPauseTurns) {
-					if (shouldPause("repetition-loop")) {
-						const outcome = await pauseAtGuard("repetition-loop", rawTurns ?? 0, effectiveTurns);
-						if (outcome === "expired") {
-							if (signal?.aborted) { await closePane(); return abortResult(); }
-							finalStatus = "paused-expired";
-							break;
-						}
-						continue;
-					}
-					finalStatus = "repetition-loop";
-					break;
-				}
-			}
-			if (waitTimedOut) {
-				await sleep(Math.min(100, Math.max(10, Math.floor(stallTimeoutMs / 4))));
-			}
-		}
-
-		if (signal?.aborted) {
-			await closePane();
-			return abortResult();
-		}
-		if (finalStatus === "paused-expired") {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "paused-expired";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage = "Paused child expired before the parent resumed it.";
-			await closePane();
-			return currentResult;
-		}
-		if (finalStatus === "blocked") {
-			settled = true;
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "blocked";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage = `Subagent is blocked in Herdr pane ${paneId} (agent ${herdrName}). Inspect with herdr agent read ${herdrName}, answer with herdr agent send-keys, or close with herdr pane close ${paneId}.`;
-			return currentResult;
-		}
-		if (finalStatus === "failed") {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "error";
-			currentResult.completedNormally = false;
-			await closePane();
-			return currentResult;
-		}
-		const progressAtExit = lastProgress ?? readProgressFile(progressFile);
-		if (finalStatus === "turn-budget-exhausted") {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "turn-budget-exhausted";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage =
-				`Turn budget exhausted: hard-killed at turn ${progressAtExit?.turns ?? 0} ` +
-				`(soft grace steered at turn ${effectiveMaxTurns}, hard limit ${effectiveMaxTurns + TURN_BUDGET_GRACE}). ` +
-				`Captured output up to this point is preserved.`;
-			await closePane();
-			return currentResult;
-		}
-		if (finalStatus === "lifespan-exceeded") {
-			let message = `Lifespan exceeded: hard-killed after ${Math.round((Date.now() - startedAt) / 1000)}s`;
-			if (progressAtExit?.currentTool) {
-				message += ` (open tool ${progressAtExit.currentTool} for ${Math.round((Date.now() - (progressAtExit.currentToolStartedAt ?? startedAt)) / 1000)}s)`;
-			}
-			message += ". Captured output up to this point is preserved.";
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "lifespan-exceeded";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage = message;
-			try {
-				const tail = await herdrAgentRead(herdrName, 40);
-				if (tail.trim()) currentResult.stderr = tail.trim();
-			} catch {
-				/* diagnostic only */
-			}
-			await closePane();
-			return currentResult;
-		}
-		if (finalStatus === "tool-timeout") {
-			const tool = progressAtExit?.currentTool ?? "unknown";
-			const silentFor = Math.round(
-				(Date.now() - (progressAtExit?.lastToolOutputAt ?? progressAtExit?.currentToolStartedAt ?? startedAt)) / 1000,
-			);
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "tool-timeout";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage =
-				`Tool timeout: tool ${tool} produced no output for ${silentFor}s ` +
-				`(killed after ${progressAtExit?.turns ?? 0} turns). Captured output up to this point is preserved.`;
-			try {
-				const tail = await herdrAgentRead(herdrName, 40);
-				if (tail.trim()) currentResult.stderr = tail.trim();
-			} catch {
-				/* diagnostic only */
-			}
-			await closePane();
-			return currentResult;
-		}
-		if (finalStatus === "repetition-loop") {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "repetition-loop";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage =
-				`Repetition loop: killed after ${progressAtExit?.repeatCount ?? 0} identical tool calls ` +
-				`(turn ${progressAtExit?.turns ?? 0}). Captured output up to this point is preserved.`;
-			try {
-				const tail = await herdrAgentRead(herdrName, 40);
-				if (tail.trim()) currentResult.stderr = tail.trim();
-			} catch {
-				/* diagnostic only */
-			}
-			await closePane();
-			return currentResult;
-		}
-		if (finalStatus === "stall-timeout") {
-			currentResult.exitCode = 1;
-			currentResult.stopReason = "stall-timeout";
-			currentResult.completedNormally = false;
-			currentResult.errorMessage =
-				`Stall timeout: no progress for ${Math.round(stallTimeoutMs / 1000)}s ` +
-				`(killed after ${progressAtExit?.turns ?? 0} turns). Captured output up to this point is preserved.`;
-			try {
-				const tail = await herdrAgentRead(herdrName, 40);
-				if (tail.trim()) currentResult.stderr = tail.trim();
-			} catch {
-				/* diagnostic only */
-			}
-			await closePane();
-			return currentResult;
-		}
-
-		let parsed = readResult();
-		if (!parsed && (finalStatus === "idle" || finalStatus === "done")) {
-			// The Herdr state hook and this extension's result writer both fire on
-			// agent_settled; give the file a short flush window before declaring no_result.
-			const deadline = Date.now() + 2_000;
-			while (!parsed && Date.now() < deadline) {
-				await sleep(50);
-				parsed = readResult();
-			}
-		}
-		if (parsed) {
-			const emptyText = parsed.text.trim() === "";
-			const failedStopReason =
-				parsed.stopReason === "error" ||
-				parsed.stopReason === "aborted" ||
-				parsed.stopReason === "length" ||
-				parsed.stopReason === "toolUse" ||
-				parsed.stopReason === "deferred" ||
-				(!!parsed.stopReason && KILLER_STOP_REASONS.has(parsed.stopReason));
-			const failed = parsed.aborted || failedStopReason || emptyText;
-			currentResult.completedNormally = !failed;
-			currentResult.stopReason = parsed.aborted
-				? "aborted"
-				: emptyText && !failedStopReason
-					? "no_result"
-					: parsed.stopReason ?? "stop";
-			currentResult.errorMessage =
-				parsed.errorMessage ??
-				(emptyText
-					? `Herdr agent ${herdrName} settled with an empty result (pane ${paneId}).`
-					: parsed.stopReason === "length"
-						? "Output length limit reached before the child produced a complete report."
-						: parsed.stopReason === "toolUse"
-							? "Child settled on an incomplete tool-use turn without a final report."
-							: undefined);
-			currentResult.exitCode = failed ? 1 : 0;
-			if (failed && !currentResult.stderr) {
-				try {
-					const tail = await herdrAgentRead(herdrName, 40);
-					if (tail.trim()) currentResult.stderr = tail.trim();
-				} catch {
-					/* diagnostic only */
-				}
-			}
-			currentResult.sessionId = parsed.sessionId ?? currentResult.sessionId;
-			currentResult.sessionFile = parsed.sessionFile ?? currentResult.sessionFile;
-			currentResult.model = parsed.model ?? currentResult.model;
-			currentResult.usage = {
-				...parsed.usage,
-				turns: parsed.turns || parsed.usage.turns,
-				toolTurns: parsed.toolTurns || parsed.usage.toolTurns,
-			};
-			const message: any = {
-				role: "assistant",
-				content: [{ type: "text", text: parsed.text }],
-				stopReason: currentResult.stopReason,
-				...(currentResult.errorMessage ? { errorMessage: currentResult.errorMessage } : {}),
-				usage: {
-					input: parsed.usage.input,
-					output: parsed.usage.output,
-					cacheRead: parsed.usage.cacheRead,
-					cacheWrite: parsed.usage.cacheWrite,
-					totalTokens: parsed.usage.contextTokens,
-					cost: { total: parsed.usage.cost },
-				},
-			};
-			currentResult.messages = [message];
-			try {
-				onProgress?.({
-					turns: currentResult.usage.turns,
-					toolTurns: currentResult.usage.toolTurns,
-					contextTokens: currentResult.usage.contextTokens,
-					inputTokens: currentResult.usage.input,
-					outputTokens: currentResult.usage.output,
-				});
-			} catch {
-				/* observers cannot own settlement */
-			}
-			if (parsed.sessionId || parsed.sessionFile) {
-				onSession?.({ sessionId: parsed.sessionId, sessionFile: parsed.sessionFile });
-			}
-			if (signal?.aborted) {
-				await closePane();
-				return abortResult();
-			}
-			await closePane();
-			return currentResult;
-		}
-
-		currentResult.exitCode = 1;
-		currentResult.completedNormally = false;
-		currentResult.stopReason = "no_result";
-		currentResult.errorMessage = `Herdr agent ${herdrName} settled without writing its result file (pane ${paneId}).`;
-		try {
-			const tail = await herdrAgentRead(herdrName, 40);
-			if (tail.trim()) currentResult.stderr = tail.trim();
-		} catch {
-			/* diagnostic only */
-		}
-		await closePane();
-		return currentResult;
-	} catch (error) {
-		if (signal?.aborted) {
-			await closePane();
-			return abortResult();
-		}
-		currentResult.exitCode = 1;
-		currentResult.completedNormally = false;
-		currentResult.stopReason = currentResult.stopReason ?? "error";
-		currentResult.errorMessage = (error as Error)?.message ?? String(error);
-		await closePane();
-		return currentResult;
-	} finally {
-		settled = true;
-		signal?.removeEventListener("abort", onAbort);
-		for (const file of [tmpPromptPath, parentPromptFilePath]) {
-			if (file)
-				try {
-					fs.unlinkSync(file);
-				} catch {
-					/* ignore */
-				}
-		}
-		for (const dir of [tmpPromptDir, tmpParentPromptDir]) {
-			if (dir)
-				try {
-					fs.rmdirSync(dir);
-				} catch {
-					/* ignore */
-				}
-		}
-		if (runDir)
-			try {
-				fs.rmSync(runDir, { recursive: true, force: true });
-			} catch {
-				/* ignore */
-			}
-	}
-}
 
 // ── Per-dispatch agent overlays (ADR-0022) ──────────────────────────────────
 
@@ -3177,9 +2188,7 @@ function formatElapsed(ms: number): string {
 
 /** Parent-facing pause notice: names the guard and the decision the parent owes. */
 function pausedNoticeText(info: PauseInfo): string {
-	const childState = info.frozen
-		? `The child is frozen (SIGSTOP) and its concurrency slot is released. Decide:`
-		: `The child is held — it keeps running until you decide (the Herdr backend has no pause verb), and its concurrency slot is released. Decide:`;
+	const childState = `The child is frozen (SIGSTOP) and its concurrency slot is released. Decide:`;
 	return (
 		`⏸ Run ${info.runId} — paused at the ${info.guard} guard after ${info.turns} turns (${formatElapsed(info.elapsedMs)}).\n\n` +
 		`${childState}\n` +
@@ -3223,9 +2232,6 @@ export interface DelegateDeps {
 	/** The child runner. Defaults to the real runSingleAgent; tests inject a
 	 *  fake here to drive dispatch without spawning pi processes. */
 	runAgent?: RunAgent;
-	/** Which delegate runner to use (orchestrator.jsonc `delegateBackend`).
-	 *  auto uses Herdr inside a Herdr pane and RPC otherwise. */
-	getDelegateBackend?: () => DelegateBackend;
 	/** Current orchestrator state for the fleet widget label (ADR-0003):
 	 *  `engaged` while the gate forces delegation, `auto` when it does not.
 	 *  Required — a defaulted label would put the widget back to guessing, and
@@ -3338,12 +2344,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 	// The execute path re-reads deps.getAsyncDefault() per call so a config
 	// change mid-session takes effect without re-registration.
 	const asyncDefault = deps.getAsyncDefault?.() ?? true;
-	const runAgentCall: RunAgent =
-		deps.runAgent ??
-		((options) =>
-			resolveDelegateBackend(deps.getDelegateBackend?.() ?? "auto") === "herdr"
-				? runSingleAgentHerdr(options)
-				: runSingleAgent(options));
+	const runAgentCall: RunAgent = deps.runAgent ?? ((options) => runSingleAgent(options));
 
 	let sessionContext: any;
 	let sessionEpoch = 0;

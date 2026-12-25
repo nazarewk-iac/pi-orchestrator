@@ -1578,7 +1578,7 @@ test("async pause: pause notice is delivered with details.paused and the resume 
 	const runId = accepted.details.accepted[0].runId;
 	assert.equal(h.sendCalls.length, 1, "pause notice is delivered while the run is paused");
 	const notice = h.sendCalls[0].msg;
-	assert.deepEqual(notice.details.paused, { guard: "repetition-loop", turns: 6, elapsedMs: 1500, runId, frozen: false });
+	assert.deepEqual(notice.details.paused, { guard: "repetition-loop", turns: 6, elapsedMs: 1500, runId });
 	assert.match(notice.content[0].text, /paused/i);
 	assert.match(notice.content[0].text, /resume/i);
 	assert.match(notice.content[0].text, /cancel/i);
@@ -2395,7 +2395,6 @@ test("RPC pause forgives turns emitted while paused and never re-pauses on the s
 	const reason = await waitForCondition(() => pauseReasons[0]);
 	assert.equal(reason.guard, "turn-budget-exhausted");
 	assert.equal(reason.turns, 7, "pause fires at maxTurns + TURN_BUDGET_GRACE");
-	assert.equal(reason.frozen, true, "the RPC child is frozen while paused");
 	// Let the already-buffered turn_end lines drain while the run is paused.
 	await new Promise((resolve) => setTimeout(resolve, 150));
 	// +3 turns over the effective count at pause (hard limit 7 + 3 = 10). The

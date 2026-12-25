@@ -145,17 +145,7 @@ function parseBuiltinFleet(value: unknown): OrchestratorConfig["builtinFleet"] |
 }
 
 export function loadConfig(cwd: string = process.cwd()): OrchestratorConfig {
-	return applyDelegateBackendEnv(applyConcurrencyEnv(readConfig(cwd)));
-}
-
-/** Per-process override: `PI_ORCHESTRATOR_DELEGATE_BACKEND` wins over the file. */
-export function applyDelegateBackendEnv(cfg: OrchestratorConfig): OrchestratorConfig {
-	const raw = process.env.PI_ORCHESTRATOR_DELEGATE_BACKEND;
-	const value = raw?.trim();
-	if (value === "auto" || value === "herdr" || value === "rpc") {
-		return { ...cfg, delegateBackend: value };
-	}
-	return cfg;
+	return applyConcurrencyEnv(readConfig(cwd));
 }
 
 /** Per-session override: `PI_ORCHESTRATOR_MAX_CONCURRENCY` wins over the file for THIS
@@ -218,10 +208,6 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			childSessions:
 				typeof raw.childSessions === "boolean" ? raw.childSessions : DEFAULT_CONFIG.childSessions,
 			async: typeof raw.async === "boolean" ? raw.async : DEFAULT_CONFIG.async,
-			delegateBackend:
-				raw.delegateBackend === "auto" || raw.delegateBackend === "herdr" || raw.delegateBackend === "rpc"
-					? raw.delegateBackend
-					: DEFAULT_CONFIG.delegateBackend,
 			p2p: typeof raw.p2p === "boolean" ? raw.p2p : DEFAULT_CONFIG.p2p,
 			p2pMaxMessages: parseSafeInteger(raw.p2pMaxMessages, 1) ?? DEFAULT_CONFIG.p2pMaxMessages,
 			stallTimeoutMs: parseStallTimeoutMs(raw.stallTimeoutMs) ?? DEFAULT_CONFIG.stallTimeoutMs,

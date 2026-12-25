@@ -11,9 +11,6 @@ export interface PauseReason {
 	guard: PauseGuard;
 	turns: number;
 	elapsedMs: number;
-	/** True when the runner actually stopped the child (RPC: SIGSTOP). False
-	 *  when the backend has no pause verb and the child keeps running (Herdr). */
-	frozen?: boolean;
 }
 /** Pause identity carried by the pause notice and the paused result details. */
 export interface PauseInfo {
@@ -21,8 +18,6 @@ export interface PauseInfo {
 	turns: number;
 	elapsedMs: number;
 	runId: number;
-	/** True when the child is frozen (RPC), false when it keeps running (Herdr). */
-	frozen: boolean;
 }
 /** Resolution of a pause: the parent's extension on resume, or expired when
  *  the expiry timer, cancel or abort ended the pause. */
@@ -260,7 +255,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 				cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: record.progress.contextTokens,
 				turns: record.progress.turns, toolTurns: record.progress.toolTurns,
 			},
-			paused: { guard: reason.guard, turns: reason.turns, elapsedMs: reason.elapsedMs, runId: record.input.runId, frozen: reason.frozen ?? false },
+			paused: { guard: reason.guard, turns: reason.turns, elapsedMs: reason.elapsedMs, runId: record.input.runId },
 		};
 	}
 	/** Hold the run, release its concurrency slot, and arm the expiry kill. */
