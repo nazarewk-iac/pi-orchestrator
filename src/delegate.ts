@@ -3656,10 +3656,45 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 	// while the orchestrator streams therefore kills the whole fleet (blocking
 	// children via their tool-call signal, async children via the watcher);
 	// ESC while fully idle is a pi-level no-op and cannot be observed.
+	// Fleet handshake for the Pi `double-esc` interrupt-target dialog (stopgap: this text is an
+	// in-repo patch, `patches/pi-orchestrator-fleet-handshake.patch`, and its durable home is this
+	// file in the fork):
+	//  - `kdn:fleet-hold` skips the next ESC cascade, so a main-thread-only interrupt leaves every
+	//    run running, still reachable through `delegate {action:'status'}`, and still delivering.
+	//    The epoch stays put too: a bumped epoch makes a live child's lease stale, which is a
+	//    second way to lose the fleet.
+	//  - `kdn:fleet-abort` kills the fleet, or one run when the payload names a `runId`, and
+	//    leaves the main turn running.
+	//  - `kdn:fleet-query` answers `kdn:fleet-state` with the live runs, so the dialog can name
+	//    each run instead of only "all sub-agents". It doubles as the capability probe: an
+	//    extension that gets no answer must not offer fleet targets.
+	// A hold expires after 5 s, so a stale hold cannot silently spare a later ESC.
+	let fleetHoldAt = 0;
+	pi.events?.on?.("kdn:fleet-hold", () => { fleetHoldAt = Date.now(); });
+	pi.events?.on?.("kdn:fleet-abort", (data: unknown) => {
+		const runId = (data as { runId?: unknown } | undefined)?.runId;
+		if (typeof runId === "number") watcher.cancel(runId);
+		else watcher.abortAll();
+	});
+	pi.events?.on?.("kdn:fleet-query", () => {
+		pi.events?.emit?.("kdn:fleet-state", {
+			at: Date.now(),
+			runs: (watcher.entries() ?? []).map((run) => ({
+				runId: run.runId,
+				agent: run.agent,
+				state: run.state,
+				task: run.task,
+			})),
+		});
+	});
 	pi.on?.("agent_end", (event: any, ctx: any) => {
 		const messages: any[] = event?.messages ?? [];
 		const last = messages[messages.length - 1];
-		if (last?.role === "assistant" && last?.stopReason === "aborted") { sessionEpoch++; watcher.abortAll(); }
+		if (last?.role === "assistant" && last?.stopReason === "aborted") {
+			const hold = Date.now() - fleetHoldAt < 5_000;
+			fleetHoldAt = 0;
+			if (!hold) { sessionEpoch++; watcher.abortAll(); }
+		}
 		else scheduleReceiptCheck(ctx);
 	});
 
