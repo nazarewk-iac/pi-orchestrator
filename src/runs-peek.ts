@@ -78,7 +78,7 @@ export function peekInvocation(entry: PeekEntry, env: PeekEnv): PeekInvocation |
 	const args = ["action", "new-pane", "--cwd", env.cwd];
 	// Name the pane after the run so the operator can tell panes apart.
 	args.push("--name", `run: ${entry.agent}`);
-	args.push("--", ...(env.piBin ? [env.piBin] : []), target.flag, target.ref);
+	args.push("--", env.piBin?.trim() || "pi", target.flag, target.ref);
 	return { bin: env.zellijBin ?? "zellij", args };
 }
 

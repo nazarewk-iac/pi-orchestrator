@@ -24,8 +24,20 @@ test("inside zellij the invocation asks the server for a named pane in the paren
 	const inv = peekInvocation(live, { cwd: "/repo", zellijSession: "llm:x" });
 	assert.deepEqual(inv, {
 		bin: "zellij",
-		args: ["action", "new-pane", "--cwd", "/repo", "--name", "run: scout", "--", "--fork", "01a1a78d"],
+		args: ["action", "new-pane", "--cwd", "/repo", "--name", "run: scout", "--", "pi", "--fork", "01a1a78d"],
 	});
+});
+
+test("with piBin unset the invocation always names a pi binary after --", () => {
+	const liveInv = peekInvocation(live, { cwd: "/repo", zellijSession: "llm:x" });
+	assert.deepEqual(liveInv?.args.slice(-4), ["--", "pi", "--fork", "01a1a78d"]);
+	const doneInv = peekInvocation(done, { cwd: "/repo", zellijSession: "llm:x" });
+	assert.deepEqual(doneInv?.args.slice(-4), ["--", "pi", "--session", "/s/01a1a111.jsonl"]);
+});
+
+test("with piBin set the invocation uses that binary path", () => {
+	const inv = peekInvocation(live, { cwd: "/repo", zellijSession: "llm:x", piBin: "/nix/store/x/bin/pi" });
+	assert.deepEqual(inv?.args.slice(-4), ["--", "/nix/store/x/bin/pi", "--fork", "01a1a78d"]);
 });
 
 test("outside zellij there is no server to ask, so the caller prints the pi command", () => {
