@@ -186,26 +186,28 @@ test("loadConfig: toolTimeoutMs rejects '600' (string), -1, 0 and NaN, falls bac
 	});
 });
 
-test("loadConfig: pauseOnGuards defaults to both pausing guards and dedupes a valid override", () => {
+const ALL_GUARDS = ["repetition-loop", "turn-budget-exhausted", "lifespan-exceeded", "tool-timeout", "stall-timeout"];
+
+test("loadConfig: pauseOnGuards defaults to all guards and dedupes a valid override", () => {
 	withConfigFile({}, () => {
-		assert.deepEqual(loadConfig().pauseOnGuards, ["repetition-loop", "turn-budget-exhausted"]);
+		assert.deepEqual(loadConfig().pauseOnGuards, ALL_GUARDS);
 	});
 	withConfigFile({ pauseOnGuards: ["turn-budget-exhausted"] }, () => {
 		assert.deepEqual(loadConfig().pauseOnGuards, ["turn-budget-exhausted"]);
 	});
-	withConfigFile({ pauseOnGuards: ["repetition-loop", "repetition-loop", "turn-budget-exhausted"] }, () => {
-		assert.deepEqual(loadConfig().pauseOnGuards, ["repetition-loop", "turn-budget-exhausted"]);
+	withConfigFile({ pauseOnGuards: ["repetition-loop", "repetition-loop", "stall-timeout", "lifespan-exceeded"] }, () => {
+		assert.deepEqual(loadConfig().pauseOnGuards, ["repetition-loop", "stall-timeout", "lifespan-exceeded"]);
 	});
 	withConfigFile({ pauseOnGuards: [] }, () => {
 		assert.deepEqual(loadConfig().pauseOnGuards, [], "an empty list is a valid opt-out");
 	});
 });
 
-test("loadConfig: pauseOnGuards rejects non-arrays and unknown guard names, falling back to both guards", () => {
-	for (const bad of ["repetition-loop", 0, -1, null, {}, ["stall-timeout"], ["repetition-loop", "stall-timeout"], [42]]) {
+test("loadConfig: pauseOnGuards rejects non-arrays and unknown guard names, falling back to all guards", () => {
+	for (const bad of ["repetition-loop", 0, -1, null, {}, ["bogus-guard"], ["repetition-loop", "bogus-guard"], [42]]) {
 		withConfigFile({ enabled: false, pauseOnGuards: bad }, () => {
 			const config = loadConfig();
-			assert.deepEqual(config.pauseOnGuards, ["repetition-loop", "turn-budget-exhausted"], `pauseOnGuards=${JSON.stringify(bad)}`);
+			assert.deepEqual(config.pauseOnGuards, ALL_GUARDS, `pauseOnGuards=${JSON.stringify(bad)}`);
 			assert.equal(config.enabled, false, "invalid pauseOnGuards must not reset other settings");
 		});
 	}
@@ -220,6 +222,36 @@ test("loadConfig: pauseExpiryMs rejects non-positive and non-number values, fall
 	withConfigFile({ pauseExpiryMs: 30000 }, () => {
 		assert.equal(loadConfig().pauseExpiryMs, 30000);
 	});
+});
+
+test("loadConfig: extension budget keys normalize with sane defaults and strict validation", () => {
+	withConfigFile({}, () => {
+		const config = loadConfig();
+		assert.equal(config.maxExtensions, 3);
+		assert.equal(config.extensionExtraTurns, 25);
+		assert.equal(config.extensionExtraMs, 900000);
+	});
+	withConfigFile({ maxExtensions: 0, extensionExtraTurns: 5, extensionExtraMs: 1200.5 }, () => {
+		const config = loadConfig();
+		assert.equal(config.maxExtensions, 0, "0 extensions disables resume");
+		assert.equal(config.extensionExtraTurns, 5);
+		assert.equal(config.extensionExtraMs, 1200.5);
+	});
+	for (const bad of ["3", -1, 1.5, NaN, null]) {
+		withConfigFile({ maxExtensions: bad }, () => {
+			assert.equal(loadConfig().maxExtensions, 3, `maxExtensions=${String(bad)}`);
+		});
+	}
+	for (const bad of ["25", 0, -1, 1.5, NaN, null]) {
+		withConfigFile({ extensionExtraTurns: bad }, () => {
+			assert.equal(loadConfig().extensionExtraTurns, 25, `extensionExtraTurns=${String(bad)}`);
+		});
+	}
+	for (const bad of ["900", 0, -1, NaN, Infinity, null]) {
+		withConfigFile({ extensionExtraMs: bad }, () => {
+			assert.equal(loadConfig().extensionExtraMs, 900000, `extensionExtraMs=${String(bad)}`);
+		});
+	}
 });
 
 test("loadConfig: missing file yields full defaults", () => {
@@ -242,8 +274,11 @@ test("loadConfig: missing file yields full defaults", () => {
 			stallTimeoutMs: 600000,
 			maxDurationMs: 3600000,
 			toolTimeoutMs: 1800000,
-			pauseOnGuards: ["repetition-loop", "turn-budget-exhausted"],
+			pauseOnGuards: ALL_GUARDS,
 			pauseExpiryMs: 900000,
+			maxExtensions: 3,
+			extensionExtraTurns: 25,
+			extensionExtraMs: 900000,
 			childSessions: true,
 			async: true,
 			p2p: false,

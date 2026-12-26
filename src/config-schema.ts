@@ -4,10 +4,21 @@ import { Create } from "typebox/value";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
+/** Every run guard. Each can pause the child and ask the parent instead of
+ *  hard-killing it; `pauseOnGuards` selects an explicit subset when needed. */
+export const PAUSE_GUARDS = [
+	"repetition-loop",
+	"turn-budget-exhausted",
+	"lifespan-exceeded",
+	"tool-timeout",
+	"stall-timeout",
+] as const;
+export type PauseGuardName = (typeof PAUSE_GUARDS)[number];
+
 /** Guards that pause the child and ask the parent instead of hard-killing it.
  *  One home for the schema default, config normalization and the delegate
  *  fallback: a deps object without `getPauseOnGuards` must not disable pausing. */
-export const DEFAULT_PAUSE_ON_GUARDS = ["repetition-loop", "turn-budget-exhausted"] as const;
+export const DEFAULT_PAUSE_ON_GUARDS = PAUSE_GUARDS;
 
 const builtinFleetEntry = Type.Object({
 	thinking: Type.Optional(Type.Enum(THINKING_LEVELS, {
@@ -122,14 +133,37 @@ const configDefinition = Type.Object({
 		exclusiveMinimum: 0,
 		default: 1_800_000,
 	}),
-	pauseOnGuards: Type.Array(Type.Union([Type.Literal("repetition-loop"), Type.Literal("turn-budget-exhausted")]), {
+	pauseOnGuards: Type.Array(Type.Union([
+		Type.Literal("repetition-loop"),
+		Type.Literal("turn-budget-exhausted"),
+		Type.Literal("lifespan-exceeded"),
+		Type.Literal("tool-timeout"),
+		Type.Literal("stall-timeout"),
+	]), {
 		default: [...DEFAULT_PAUSE_ON_GUARDS],
-		description: "Guards that PAUSE the child and ask the parent instead of hard-killing it. Any guard not listed keeps killing.",
+		description: "Guards that PAUSE the child and ask the parent instead of hard-killing it. All five guards pause by default; list an explicit subset to keep the rest hard-killing, or [] to disable pausing.",
 	}),
 	pauseExpiryMs: Type.Number({
 		exclusiveMinimum: 0,
 		default: 900000,
 		description: "How long a paused child is held (ms) before the default kill fires. Covers a slow or absent parent.",
+	}),
+	maxExtensions: Type.Integer({
+		description: "Maximum number of extensions (resumes) allowed for one paused run. A resume past this budget is rejected with a clear message to the parent. Must be a nonnegative safe integer; invalid runtime values fall back to the default without coercion.",
+		minimum: 0,
+		maximum: Number.MAX_SAFE_INTEGER,
+		default: 3,
+	}),
+	extensionExtraTurns: Type.Integer({
+		description: "Suggested/default extra turns reported in a pause notice for {action: \"resume\"}. Must be a positive safe integer; invalid runtime values fall back to the default without coercion.",
+		minimum: 1,
+		maximum: Number.MAX_SAFE_INTEGER,
+		default: 25,
+	}),
+	extensionExtraMs: Type.Number({
+		description: "Suggested/default extra wall-clock milliseconds reported in a pause notice for {action: \"resume\"}. Must be a positive finite number; invalid runtime values fall back to the default without coercion.",
+		exclusiveMinimum: 0,
+		default: 900000,
 	}),
 	childSessions: Type.Boolean({
 		description: "Keep persistent subagent pi sessions beside the parent's session, named orch: <agent> — <task> and linked to the parent. delegate({action: \"sessions\"}) lists them; partial transcripts survive failure/cancellation. false restores ephemeral children (--no-session).",

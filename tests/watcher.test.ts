@@ -14,7 +14,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createRunWatcher, type RunDelivery, type RunWatcherDeps } from "../src/run-lifecycle.ts";
+import { createRunWatcher, type PauseOutcome, type PauseReason, type RunDelivery, type RunWatcherDeps } from "../src/run-lifecycle.ts";
 import type { SingleResult } from "../src/delegate.ts";
 
 function makeResult(overrides: Partial<SingleResult> = {}): SingleResult {
@@ -52,7 +52,7 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 		runId: number;
 		killCalls(): number[];
 		registerLater(): void;
-		pause(reason: { guard: "repetition-loop" | "turn-budget-exhausted"; turns: number; elapsedMs: number }): Promise<{ extraTurns?: number; extraMs?: number; expired?: boolean }>;
+		pause(reason: PauseReason): Promise<PauseOutcome>;
 		settle(result?: Partial<SingleResult>): void;
 		reject(error: Error): void;
 		started(): boolean;
@@ -60,7 +60,7 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 
 	const runs: ManualRun[] = [];
 	function startManual(
-		overrides: { agent?: string; task?: string; mode?: "single" | "parallel"; runId?: number; deferKill?: boolean } = {},
+		overrides: { agent?: string; task?: string; mode?: "single" | "parallel"; runId?: number; deferKill?: boolean; pushResult?: boolean } = {},
 	): ManualRun {
 		const agent = overrides.agent ?? "scout";
 		const task = overrides.task ?? "recon auth flow";
@@ -70,13 +70,14 @@ function makeWatcher(overrides: Partial<RunWatcherDeps> = {}) {
 		let settleRun: ((result: SingleResult) => void) | undefined;
 		let rejectRun: ((error: Error) => void) | undefined;
 		let lateRegisterKill: (() => void) | undefined;
-		let pauseRun: ((reason: { guard: "repetition-loop" | "turn-budget-exhausted"; turns: number; elapsedMs: number }) => Promise<{ extraTurns?: number; extraMs?: number; expired?: boolean }>) | undefined;
+		let pauseRun: ((reason: PauseReason) => Promise<PauseOutcome>) | undefined;
 		const accepted = watcher.start({
 			runId,
 			agent,
 			task,
 			mode,
 			widgetKey: `${mode}:${runId}`,
+			...(overrides.pushResult !== undefined ? { pushResult: overrides.pushResult } : {}),
 			start: (opts) =>
 				new Promise<SingleResult>((resolve, reject) => {
 					settleRun = (result) => resolve(result);
@@ -628,4 +629,121 @@ test("abortAll clears a pending pause timer and unblocks the runner", async () =
 	assert.equal(run.killCalls().length, 1, "only abortAll's kill, not the cleared expiry timer");
 	await new Promise((resolve) => setTimeout(resolve, 40));
 	assert.equal(run.killCalls().length, 1, "the cleared pause timer never fired");
+});
+
+
+// ── Enriched pause notice / extension budget / expiry fixes ────────────────
+
+test("every guard pauses with the enriched notice fields and extension budget", async () => {
+	const cases = [
+		["repetition-loop", "repeatCount"],
+		["turn-budget-exhausted", "maxTurns"],
+		["lifespan-exceeded", "maxDurationMs"],
+		["tool-timeout", "toolTimeoutMs"],
+		["stall-timeout", "stallTimeoutMs"],
+	] as const;
+	for (const [guard, limitName] of cases) {
+		const h = makeWatcher({ extensionBudget: () => ({ maxExtensions: 2, extraTurns: 10, extraMs: 5000 }) });
+		const run = h.startManual({ runId: 1, pushResult: true });
+		let resolved: PauseOutcome | undefined;
+		run.pause({
+			guard,
+			turns: 3,
+			elapsedMs: 1500,
+			limitName,
+			limitValue: 100,
+			observedValue: 150,
+			usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 3, turns: 3, toolTurns: 1 },
+			partialOutput: "partial output text",
+			lastTool: "bash: ls",
+			limits: { maxTurns: 50, maxDurationMs: 1000, toolTimeoutMs: 2000, stallTimeoutMs: 3000 },
+		}).then((o) => { resolved = o; });
+		await flush();
+		assert.equal(h.deliveries.length, 1, `${guard}: pause notice delivered`);
+		const delivery = h.deliveries[0];
+		const info = delivery.paused!;
+		assert.equal(info.guard, guard);
+		assert.equal(info.agent, "scout");
+		assert.equal(info.limitName, limitName);
+		assert.equal(info.limitValue, 100);
+		assert.equal(info.observedValue, 150);
+		assert.equal(info.turns, 3);
+		assert.equal(info.elapsedMs, 1500);
+		assert.equal(info.partialOutput, "partial output text");
+		assert.equal(info.lastTool, "bash: ls");
+		assert.deepEqual(info.usage, { input: 1, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 3, turns: 3, toolTurns: 1 });
+		assert.deepEqual(info.limits, { maxTurns: 50, maxDurationMs: 1000, toolTimeoutMs: 2000, stallTimeoutMs: 3000 });
+		assert.equal(info.extensionsUsed, 0);
+		assert.equal(info.extensionsRemaining, 2);
+		assert.equal(info.maxExtensions, 2);
+		assert.deepEqual(info.suggested, { extraTurns: 10, extraMs: 5000 });
+		assert.equal(delivery.result.partialOutput, "partial output text");
+		h.watcher.resume(1, { extraTurns: 1, extraMs: 1000 });
+		await flush();
+		assert.deepEqual(resolved, { extraTurns: 1, extraMs: 1000 });
+		run.settle();
+		await h.finishAll();
+	}
+});
+
+test("resume enforces maxExtensions and reports the remaining budget", async () => {
+	const h = makeWatcher({ extensionBudget: () => ({ maxExtensions: 1, extraTurns: 5, extraMs: 100 }) });
+	const run = h.startManual({ runId: 1 });
+	run.pause({ guard: "repetition-loop", turns: 1, elapsedMs: 1 });
+	const first = h.watcher.resume(1, { extraTurns: 2 });
+	assert.equal(first.extensionsUsed, 1);
+	assert.equal(first.extensionsRemaining, 0);
+	assert.equal(first.maxExtensions, 1);
+	run.pause({ guard: "repetition-loop", turns: 2, elapsedMs: 2 });
+	assert.throws(() => h.watcher.resume(1, { extraTurns: 2 }), /maxExtensions/);
+	h.watcher.cancel(1);
+	await flush();
+	run.settle();
+});
+
+test("resume fills the dimension the fired guard needs when the caller omits it", async () => {
+	const h = makeWatcher({ extensionBudget: () => ({ maxExtensions: 3, extraTurns: 7, extraMs: 1234 }) });
+	const run = h.startManual({ runId: 1 });
+	run.pause({ guard: "lifespan-exceeded", turns: 1, elapsedMs: 10 });
+	let outcome: PauseOutcome | undefined;
+	const resumed = h.watcher.resume(1, { extraTurns: 1 });
+	assert.equal(resumed.extraTurns, 1);
+	assert.equal(resumed.extraMs, 1234, "time guard gets the suggested extraMs");
+	run.pause({ guard: "turn-budget-exhausted", turns: 2, elapsedMs: 20 });
+	const second = h.watcher.resume(1, { extraMs: 50 });
+	assert.equal(second.extraTurns, 7, "turn guard gets the suggested extraTurns");
+	assert.equal(second.extraMs, 50);
+	run.settle();
+	await h.finishAll();
+});
+
+test("expiry keeps the pending pause notice and delivers partial output with paused-expired", async () => {
+	let canDeliver = false;
+	const h = makeWatcher({
+		pauseExpiryMs: () => 5,
+		canDeliver: () => canDeliver,
+		extensionBudget: () => ({ maxExtensions: 3, extraTurns: 5, extraMs: 100 }),
+	});
+	const run = h.startManual({ runId: 1, pushResult: true });
+	run.pause({
+		guard: "lifespan-exceeded",
+		turns: 2,
+		elapsedMs: 200,
+		limitName: "maxDurationMs",
+		limitValue: 100,
+		observedValue: 200,
+		partialOutput: "partial before expiry",
+	});
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(run.killCalls().length, 1, "expiry killed the child");
+	canDeliver = true;
+	run.settle({ completedNormally: false, exitCode: 1, stopReason: "aborted", errorMessage: "Subagent was aborted", messages: [] });
+	await flush();
+	assert.equal(h.deliveries.length, 2, "pending pause notice and final outcome both delivered");
+	assert.equal(h.deliveries[0].paused?.guard, "lifespan-exceeded");
+	const outcome = h.deliveries[1].result;
+	assert.equal(outcome.stopReason, "paused-expired");
+	assert.match(outcome.errorMessage ?? "", /expired/i);
+	assert.doesNotMatch(outcome.errorMessage ?? "", /aborted/i);
+	assert.equal(outcome.partialOutput, "partial before expiry");
 });

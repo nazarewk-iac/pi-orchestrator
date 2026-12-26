@@ -271,20 +271,55 @@
           {
             "type": "string",
             "const": "turn-budget-exhausted"
+          },
+          {
+            "type": "string",
+            "const": "lifespan-exceeded"
+          },
+          {
+            "type": "string",
+            "const": "tool-timeout"
+          },
+          {
+            "type": "string",
+            "const": "stall-timeout"
           }
         ]
       },
       "default": [
         "repetition-loop",
-        "turn-budget-exhausted"
+        "turn-budget-exhausted",
+        "lifespan-exceeded",
+        "tool-timeout",
+        "stall-timeout"
       ],
-      "description": "Guards that PAUSE the child and ask the parent instead of hard-killing it. Any guard not listed keeps killing."
+      "description": "Guards that PAUSE the child and ask the parent instead of hard-killing it. All five guards pause by default; list an explicit subset to keep the rest hard-killing, or [] to disable pausing."
     },
     "pauseExpiryMs": {
       "type": "number",
       "exclusiveMinimum": 0,
       "default": 900000,
       "description": "How long a paused child is held (ms) before the default kill fires. Covers a slow or absent parent."
+    },
+    "maxExtensions": {
+      "type": "integer",
+      "description": "Maximum number of extensions (resumes) allowed for one paused run. A resume past this budget is rejected with a clear message to the parent. Must be a nonnegative safe integer; invalid runtime values fall back to the default without coercion.",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "default": 3
+    },
+    "extensionExtraTurns": {
+      "type": "integer",
+      "description": "Suggested/default extra turns reported in a pause notice for {action: \"resume\"}. Must be a positive safe integer; invalid runtime values fall back to the default without coercion.",
+      "minimum": 1,
+      "maximum": 9007199254740991,
+      "default": 25
+    },
+    "extensionExtraMs": {
+      "type": "number",
+      "description": "Suggested/default extra wall-clock milliseconds reported in a pause notice for {action: \"resume\"}. Must be a positive finite number; invalid runtime values fall back to the default without coercion.",
+      "exclusiveMinimum": 0,
+      "default": 900000
     },
     "childSessions": {
       "type": "boolean",

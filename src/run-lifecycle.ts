@@ -1,23 +1,70 @@
 /** One live-session owner for admission, execution, cancellation and retained Results. */
 import { randomUUID } from "node:crypto";
 import type { SingleResult } from "./delegate.ts";
+import { DEFAULT_CONFIG } from "./config-schema.ts";
 
 export type RunMode = "single" | "parallel" | "chain";
 export type RunState = "queued" | "running" | "paused" | "delivery-pending" | "delivery-failed";
 /** Guards that can pause a child and ask the parent instead of hard-killing it. */
-export type PauseGuard = "repetition-loop" | "turn-budget-exhausted";
+export type PauseGuard =
+	| "repetition-loop"
+	| "turn-budget-exhausted"
+	| "lifespan-exceeded"
+	| "tool-timeout"
+	| "stall-timeout";
+/** Config/limit name that fired for a guard. */
+export type PauseLimitName = "maxTurns" | "maxDurationMs" | "toolTimeoutMs" | "stallTimeoutMs" | "repeatCount";
+export interface PauseUsage {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	contextTokens: number;
+	turns: number;
+	toolTurns: number;
+}
+/** Effective per-run budgets at the moment of the pause. */
+export interface PauseLimits {
+	maxTurns: number;
+	maxDurationMs: number;
+	toolTimeoutMs: number;
+	stallTimeoutMs: number;
+}
 /** Why a run was paused, captured at the guard that fired. */
 export interface PauseReason {
 	guard: PauseGuard;
 	turns: number;
 	elapsedMs: number;
+	/** The limit that fired and its effective value. Defaults derive from guard. */
+	limitName?: PauseLimitName;
+	limitValue?: number;
+	/** Observed value for the limit that fired (turns, elapsed, tool/stall time). */
+	observedValue?: number;
+	usage?: Partial<PauseUsage>;
+	/** Child partial output (last assistant text + last tool), truncated. */
+	partialOutput?: string;
+	lastTool?: string;
+	limits?: PauseLimits;
 }
-/** Pause identity carried by the pause notice and the paused result details. */
+/** Pause identity and decision data carried by the pause notice and result. */
 export interface PauseInfo {
 	guard: PauseGuard;
 	turns: number;
 	elapsedMs: number;
 	runId: number;
+	agent: string;
+	limitName: PauseLimitName;
+	limitValue: number;
+	observedValue: number;
+	usage: PauseUsage;
+	partialOutput?: string;
+	lastTool?: string;
+	limits: PauseLimits;
+	extensionsUsed: number;
+	extensionsRemaining: number;
+	maxExtensions: number;
+	suggested: { extraTurns: number; extraMs: number };
 }
 /** Resolution of a pause: the parent's extension on resume, or expired when
  *  the expiry timer, cancel or abort ended the pause. */
@@ -33,6 +80,9 @@ export interface ResumedRun {
 	state: RunState;
 	extraTurns: number;
 	extraMs: number;
+	extensionsUsed: number;
+	extensionsRemaining: number;
+	maxExtensions: number;
 }
 export interface RunProgress {
 	turns: number;
@@ -81,6 +131,9 @@ export interface RunWatcherDeps {
 	limits?(): { maxConcurrency: number; maxQueuedRuns: number };
 	/** How long a paused child is held before the expiry kill fires (ms). */
 	pauseExpiryMs?(): number;
+	/** Extension budget for paused runs (orchestrator.json maxExtensions /
+	 *  extensionExtraTurns / extensionExtraMs). */
+	extensionBudget?(): { maxExtensions?: number; extraTurns?: number; extraMs?: number };
 }
 export interface RunWatcherStartInput {
 	runId: number;
@@ -168,14 +221,20 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		 *  runner awaits. Cleared on resume, expiry, cancel, abort or finish. */
 		paused?: {
 			reason: PauseReason;
+			info: PauseInfo;
 			timer: ReturnType<typeof setTimeout>;
 			promise: Promise<PauseOutcome>;
 			resolve(outcome: PauseOutcome): void;
 		};
+		/** Latest pause info, kept through expiry so the final paused-expired
+		 *  outcome still carries the guard, partial output and budget. */
+		pauseInfo?: PauseInfo;
 		/** Set when the expiry timer fired: the outcome becomes paused-expired. */
 		pauseExpired: boolean;
 		/** Pause notice awaiting an idle-gated delivery to the parent (async runs). */
 		pauseNotice?: RunDelivery;
+		/** How many times this run was resumed/extended (maxExtensions budget). */
+		extensionsUsed: number;
 		/** Whether the final outcome is pushed to the parent (async dispatch). A
 		 *  blocking run flips this on pause so its final result is still delivered
 		 *  after the parent resumes it. */
@@ -234,6 +293,71 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		const value = deps.pauseExpiryMs?.();
 		return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 900_000;
 	}
+	function extensionBudget() {
+		const value = deps.extensionBudget?.();
+		return {
+			maxExtensions:
+				typeof value?.maxExtensions === "number" && Number.isSafeInteger(value.maxExtensions) && value.maxExtensions >= 0
+					? value.maxExtensions
+					: DEFAULT_CONFIG.maxExtensions,
+			extraTurns:
+				typeof value?.extraTurns === "number" && Number.isSafeInteger(value.extraTurns) && value.extraTurns > 0
+					? value.extraTurns
+					: DEFAULT_CONFIG.extensionExtraTurns,
+			extraMs:
+				typeof value?.extraMs === "number" && Number.isFinite(value.extraMs) && value.extraMs > 0
+					? value.extraMs
+					: DEFAULT_CONFIG.extensionExtraMs,
+		};
+	}
+	function defaultLimitName(guard: PauseGuard): PauseLimitName {
+		switch (guard) {
+			case "turn-budget-exhausted": return "maxTurns";
+			case "lifespan-exceeded": return "maxDurationMs";
+			case "tool-timeout": return "toolTimeoutMs";
+			case "stall-timeout": return "stallTimeoutMs";
+			case "repetition-loop": return "repeatCount";
+		}
+	}
+	function isTimeGuard(guard: PauseGuard): boolean {
+		return guard === "lifespan-exceeded" || guard === "tool-timeout" || guard === "stall-timeout";
+	}
+	function buildPauseInfo(record: Record, reason: PauseReason): PauseInfo {
+		const progress = record.progress;
+		const usage: PauseUsage = {
+			input: reason.usage?.input ?? progress.inputTokens,
+			output: reason.usage?.output ?? progress.outputTokens,
+			cacheRead: reason.usage?.cacheRead ?? 0,
+			cacheWrite: reason.usage?.cacheWrite ?? 0,
+			cost: reason.usage?.cost ?? 0,
+			contextTokens: reason.usage?.contextTokens ?? progress.contextTokens,
+			turns: reason.usage?.turns ?? reason.turns ?? progress.turns,
+			toolTurns: reason.usage?.toolTurns ?? progress.toolTurns,
+		};
+		const limits: PauseLimits = reason.limits ?? { maxTurns: 0, maxDurationMs: 0, toolTimeoutMs: 0, stallTimeoutMs: 0 };
+		const budget = extensionBudget();
+		const extensionsUsed = record.extensionsUsed;
+		return {
+			guard: reason.guard,
+			turns: reason.turns,
+			elapsedMs: reason.elapsedMs,
+			runId: record.input.runId,
+			agent: record.input.agent,
+			limitName: reason.limitName ?? defaultLimitName(reason.guard),
+			limitValue: reason.limitValue ?? 0,
+			observedValue:
+				reason.observedValue ??
+				(reason.guard === "lifespan-exceeded" ? reason.elapsedMs : reason.turns),
+			usage,
+			...(reason.partialOutput ? { partialOutput: reason.partialOutput } : {}),
+			...(reason.lastTool ? { lastTool: reason.lastTool } : {}),
+			limits,
+			extensionsUsed,
+			extensionsRemaining: Math.max(0, budget.maxExtensions - extensionsUsed),
+			maxExtensions: budget.maxExtensions,
+			suggested: { extraTurns: budget.extraTurns, extraMs: budget.extraMs },
+		};
+	}
 	/** Clear a pending pause timer and unblock the runner's await. */
 	function settlePause(record: Record, outcome: PauseOutcome) {
 		const paused = record.paused;
@@ -242,20 +366,17 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		record.paused = undefined;
 		paused.resolve(outcome);
 	}
-	function pausedResult(record: Record, reason: PauseReason): SingleResult {
+	function pausedResult(record: Record, info: PauseInfo): SingleResult {
 		// A paused run is alive and resumable, not a failed process: carry the real
 		// agent source and a neutral exit code (0 — no child process has exited).
 		return {
 			agent: record.input.agent, agentSource: record.input.agentSource ?? "unknown", task: record.input.task,
 			exitCode: 0, completedNormally: false, messages: [], stderr: "",
 			stopReason: "paused",
-			errorMessage: `Paused at the ${reason.guard} guard after ${reason.turns} turns.`,
-			usage: {
-				input: record.progress.inputTokens, output: record.progress.outputTokens,
-				cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: record.progress.contextTokens,
-				turns: record.progress.turns, toolTurns: record.progress.toolTurns,
-			},
-			paused: { guard: reason.guard, turns: reason.turns, elapsedMs: reason.elapsedMs, runId: record.input.runId },
+			errorMessage: `Paused at the ${info.guard} guard after ${info.turns} turns (${info.limitName}=${info.limitValue}, observed ${info.observedValue}).`,
+			...(info.partialOutput ? { partialOutput: info.partialOutput } : {}),
+			usage: { ...info.usage },
+			paused: info,
 		};
 	}
 	/** Hold the run, release its concurrency slot, and arm the expiry kill. */
@@ -266,10 +387,12 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		const promise = new Promise<PauseOutcome>((done) => { resolve = done; });
 		const timer = setTimeout(() => expirePause(record), pauseExpiryLimit());
 		timer.unref?.();
-		record.paused = { reason, timer, promise, resolve };
+		const info = buildPauseInfo(record, reason);
+		record.paused = { reason, info, timer, promise, resolve };
+		record.pauseInfo = info;
 		record.state = "paused";
 		if (record.holdsSlot) { record.holdsSlot = false; active--; }
-		const paused = pausedResult(record, reason);
+		const paused = pausedResult(record, info);
 		if (record.input.pushResult === true) {
 			record.pauseNotice = {
 				runId: record.input.runId, deliveryId: randomUUID(),
@@ -287,11 +410,12 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		flush();
 		return promise;
 	}
-	/** Expiry timer fire: mark the terminal outcome and kill through the normal path. */
+	/** Expiry timer fire: mark the terminal outcome and kill through the normal path.
+	 *  The pause notice is NOT dropped here: finish delivers an undelivered notice
+	 *  before the paused-expired outcome, and the outcome keeps the partial output. */
 	function expirePause(record: Record) {
 		if (!record.paused || record.settled) return;
 		record.pauseExpired = true;
-		record.pauseNotice = undefined;
 		settlePause(record, { expired: true });
 		if (record.state === "paused") record.state = "running";
 		kill(record);
@@ -350,6 +474,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 	function finish(record: Record, result: SingleResult) {
 		if (record.settled) return;
 		record.settled = true;
+		const pendingPauseNotice = record.pauseNotice;
 		record.pauseNotice = undefined;
 		settlePause(record, { expired: true });
 		if (record.holdsSlot) { record.holdsSlot = false; active--; }
@@ -357,11 +482,24 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			...result, completedNormally: false, stopReason: "aborted",
 			errorMessage: record.cancelled ? "Cancelled by orchestrator." : "Parent session aborted.",
 		};
-		else if (record.pauseExpired) result = {
-			...result, completedNormally: false, stopReason: "paused-expired",
-			errorMessage: result.errorMessage ?? "Paused child expired before the parent resumed it.",
-		};
+		else if (record.pauseExpired) {
+			const info = record.pauseInfo ?? record.paused?.info;
+			const partial = result.partialOutput ?? info?.partialOutput;
+			result = {
+				...result, completedNormally: false, stopReason: "paused-expired",
+				// A watchdog abort result ("Subagent was aborted") must not mask the
+				// paused-expired reason: this message always wins on this path.
+				errorMessage: `Paused child expired before the parent resumed it${info ? ` (guard: ${info.guard}, run ${info.runId})` : ""}.`,
+				...(partial ? { partialOutput: partial } : {}),
+				...(info ? { paused: info } : {}),
+			};
+		}
 		record.outcome = result;
+		// Preserve a pause notice that was still waiting for delivery when the run
+		// settled (expiry/cancel/finish): deliver it before the final outcome.
+		if (pendingPauseNotice && !record.aborted && !record.cancelled) {
+			try { deps.deliver(pendingPauseNotice); } catch { /* final outcome still delivers */ }
+		}
 		settledRuns.add(record.input.runId);
 		while (settledRuns.size > 256) {
 			const oldest = settledRuns.values().next().value;
@@ -450,7 +588,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			const record: Record = {
 				input, acceptedAt: deps.now(), controller: new AbortController(),
 				state: "queued", started: false, settled: false, cancelled: false, aborted: false,
-				killIssued: false, holdsSlot: false, pauseExpired: false,
+				killIssued: false, holdsSlot: false, pauseExpired: false, extensionsUsed: 0,
 				pushResult: input.pushResult !== false, extraTurns: 0, extraMs: 0,
 				progress: emptyProgress(), deliveryId: randomUUID(), deliveryAttempt: 0, resolve, result,
 			};
@@ -572,15 +710,28 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 		resume(runId, extension = {}) {
 			const record = records.get(runId);
 			if (!record || !record.paused) throw new Error(`Run ${runId} is not paused.`);
-			const extraTurns = typeof extension.extraTurns === "number" && Number.isFinite(extension.extraTurns) && extension.extraTurns > 0
+			let extraTurns = typeof extension.extraTurns === "number" && Number.isFinite(extension.extraTurns) && extension.extraTurns > 0
 				? Math.floor(extension.extraTurns) : 0;
-			const extraMs = typeof extension.extraMs === "number" && Number.isFinite(extension.extraMs) && extension.extraMs > 0
+			let extraMs = typeof extension.extraMs === "number" && Number.isFinite(extension.extraMs) && extension.extraMs > 0
 				? extension.extraMs : 0;
 			if (extraTurns <= 0 && extraMs <= 0) {
 				throw new Error("resume requires extraTurns or extraMs: a resume with no extension would re-pause at the same guard.");
 			}
+			const budget = extensionBudget();
+			if (record.extensionsUsed >= budget.maxExtensions) {
+				throw new Error(
+					`Run ${runId} already used all ${budget.maxExtensions} extension${budget.maxExtensions === 1 ? "" : "s"} ` +
+					`(maxExtensions=${budget.maxExtensions}); it cannot be resumed again. Cancel it or start a new run.`,
+				);
+			}
+			const guard = record.paused.reason.guard;
+			// Extend the dimension the fired guard needs when the caller omitted it:
+			// a time guard resumed with turns only (or vice versa) must not re-trip.
+			if (isTimeGuard(guard) && extraMs <= 0) extraMs = budget.extraMs;
+			if (!isTimeGuard(guard) && guard === "turn-budget-exhausted" && extraTurns <= 0) extraTurns = budget.extraTurns;
 			record.extraTurns += extraTurns;
 			record.extraMs += extraMs;
+			record.extensionsUsed += 1;
 			const paused = record.paused;
 			clearTimeout(paused.timer);
 			record.paused = undefined;
@@ -592,7 +743,12 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 			active++;
 			paused.resolve({ extraTurns, extraMs });
 			publish();
-			return { runId: record.input.runId, agent: record.input.agent, state: record.state, extraTurns, extraMs };
+			const maxExtensions = budget.maxExtensions;
+			return {
+				runId: record.input.runId, agent: record.input.agent, state: record.state,
+				extraTurns, extraMs, extensionsUsed: record.extensionsUsed,
+				extensionsRemaining: Math.max(0, maxExtensions - record.extensionsUsed), maxExtensions,
+			};
 		},
 		abortAll() {
 			aborting = true;

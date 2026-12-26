@@ -105,8 +105,8 @@ import { Box, Container, Markdown, Spacer, Text, truncateToWidth, visibleWidth }
 import { Type } from "typebox";
 import type { AgentConfig } from "./agents.ts";
 import { loadConfig, toolMatchesAnyMatcher } from "./config.ts";
-import { DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS } from "./config-schema.ts";
-import { createRunWatcher, type PauseGuard, type PauseInfo, type PauseOutcome, type PauseReason, type RunDelivery, type RunHandle, type RunWatcher, type RunWatcherStartInput, type RunningTask } from "./run-lifecycle.ts";
+import { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS } from "./config-schema.ts";
+import { createRunWatcher, type PauseGuard, type PauseInfo, type PauseLimitName, type PauseOutcome, type PauseReason, type RunDelivery, type RunHandle, type RunWatcher, type RunWatcherStartInput, type RunningTask } from "./run-lifecycle.ts";
 import { createSessionStats, type SessionStats } from "./session-stats.ts";
 import { createPeerRouter, parentSteerText } from "./p2p.ts";
 import type { PeekEntry } from "./runs-peek.ts";
@@ -570,6 +570,9 @@ export interface SingleResult {
 	sessionId?: string;
 	/** Set on a paused result: the guard that fired and the decision the parent owes. */
 	paused?: PauseInfo;
+	/** Partial child output captured when a run paused or expired (last
+	 *  assistant text + last tool), used when messages carry no final text. */
+	partialOutput?: string;
 }
 
 export interface SubagentDetails {
@@ -608,16 +611,68 @@ export function isToolTurn(message: Message | undefined, toolResults?: readonly 
 	return message.content.some((part) => part.type === "toolCall");
 }
 
-function getFinalOutput(messages: Message[]): string {
+function getFinalOutput(messages: Message[], fallback = ""): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
 		if (msg.role === "assistant") {
 			for (const part of msg.content) {
-				if (part.type === "text") return part.text;
+				if (part.type === "text" && typeof part.text === "string" && part.text.length > 0) return part.text;
 			}
 		}
 	}
-	return "";
+	return fallback;
+}
+
+/** Build the pause notice's partial-output snapshot: last assistant text
+ *  (truncated ~2000 chars) plus the last tool name/command if available. */
+const PARTIAL_OUTPUT_TEXT_LIMIT = 2000;
+const PARTIAL_OUTPUT_TOOL_LIMIT = 500;
+export function buildPausePartialOutput(
+	messages: Message[],
+	currentTool: string | null,
+): { partialOutput?: string; lastTool?: string } {
+	let text = "";
+	for (let i = messages.length - 1; i >= 0 && !text; i--) {
+		const msg = messages[i];
+		if (msg.role !== "assistant") continue;
+		for (const part of msg.content) {
+			if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
+				text = part.text.trim();
+				break;
+			}
+		}
+	}
+	let lastTool: string | undefined;
+	for (let i = messages.length - 1; i >= 0 && !lastTool; i--) {
+		const msg = messages[i];
+		if (msg.role !== "assistant") continue;
+		for (let j = msg.content.length - 1; j >= 0; j--) {
+			const part = msg.content[j];
+			if (part.type !== "toolCall") continue;
+			const args = (part.arguments ?? {}) as Record<string, unknown>;
+			const detail =
+				typeof args.command === "string" ? args.command
+				: typeof args.file_path === "string" ? args.file_path
+				: typeof args.path === "string" ? args.path
+				: typeof args.pattern === "string" ? args.pattern
+				: undefined;
+			lastTool = detail ? `${part.name}: ${detail}` : part.name;
+			break;
+		}
+	}
+	if (!lastTool && currentTool) lastTool = currentTool;
+	if (lastTool && lastTool.length > PARTIAL_OUTPUT_TOOL_LIMIT) {
+		lastTool = `${lastTool.slice(0, PARTIAL_OUTPUT_TOOL_LIMIT)}…`;
+	}
+	let partialOutput = text;
+	if (partialOutput.length > PARTIAL_OUTPUT_TEXT_LIMIT) {
+		partialOutput = `${partialOutput.slice(0, PARTIAL_OUTPUT_TEXT_LIMIT)}…`;
+	}
+	if (lastTool) partialOutput = partialOutput ? `${partialOutput}\n\nLast tool: ${lastTool}` : `Last tool: ${lastTool}`;
+	return {
+		...(partialOutput ? { partialOutput } : {}),
+		...(lastTool ? { lastTool } : {}),
+	};
 }
 
 /**
@@ -726,14 +781,15 @@ function getResultOutput(result: SingleResult): string {
 	// Budget-exhausted, stall-killed and other watchdog-killed runs report the reason AND everything
 	// captured so far.
 	let output: string;
+	const fallback = result.partialOutput ?? "";
 	if (result.stopReason && KILLER_STOP_REASONS.has(result.stopReason)) {
-		const partial = getFinalOutput(result.messages);
+		const partial = getFinalOutput(result.messages, fallback);
 		const reason = result.errorMessage || "Run was killed";
 		output = partial ? `${reason}\n\nPartial output:\n${partial}` : reason;
 	} else if (isFailedResult(result)) {
-		output = result.errorMessage || result.stderr || getFinalOutput(result.messages) || "(no output)";
+		output = result.errorMessage || result.stderr || getFinalOutput(result.messages, fallback) || "(no output)";
 	} else {
-		output = getFinalOutput(result.messages) || "(no output)";
+		output = getFinalOutput(result.messages, fallback) || "(no output)";
 	}
 	return withSessionNote(result, output);
 }
@@ -1208,6 +1264,10 @@ export interface RunSingleAgentOptions {
 	pause?: (reason: PauseReason) => Promise<PauseOutcome>;
 	/** Guards that pause instead of hard-killing (orchestrator.json pauseOnGuards). */
 	pauseOnGuards?: string[];
+	/** Default extension reported/used when a resume omits the dimension the
+	 *  fired guard needs (orchestrator.json extensionExtraTurns/extensionExtraMs). */
+	extensionExtraTurns?: number;
+	extensionExtraMs?: number;
 	/** Run id from the live-session watcher. */
 	runId?: number;
 }
@@ -1261,6 +1321,8 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		onSession,
 		pause,
 		pauseOnGuards,
+		extensionExtraTurns = DEFAULT_CONFIG.extensionExtraTurns,
+		extensionExtraMs = DEFAULT_CONFIG.extensionExtraMs,
 	} = opts;
 	const agent = opts.agentConfig ?? agents.find((a) => a.name === agentName);
 
@@ -1414,6 +1476,9 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 		let repeatWarned = false;
 		let pausing = false;
 		let effectiveMaxTurns = maxTurns;
+		let effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
+		let effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
+		let effectiveStallTimeoutMs = stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
 		// Turn accounting for pause-on-guard: `turnBaseline` holds the turns that
 		// arrived while the child was paused (already-buffered stdout lines), and
 		// `lastPauseTurns` the effective turn count of the guard that fired. A
@@ -1467,8 +1532,6 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			if (tail.length > DIAGNOSTIC_TAIL_MAX_BYTES) tail = tail.slice(-DIAGNOSTIC_TAIL_MAX_BYTES);
 			currentResult.stderr += currentResult.stderr ? `${NL}${tail}` : tail;
 		};
-		let effectiveMaxDurationMs = maxDurationMs ?? DEFAULT_MAX_DURATION_MS;
-		const effectiveToolTimeoutMs = toolTimeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
 		let stallTimer: NodeJS.Timeout | undefined;
 		const stopStallWatchdog = () => {
 			if (watchdogActive) {
@@ -1538,7 +1601,12 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 
 			const pauseGuards = new Set<string>(pauseOnGuards ?? []);
 			const shouldPause = (guard: PauseGuard) => pauseGuards.has(guard) && typeof pause === "function";
-			const pauseAtGuard = (guard: PauseGuard) => {
+			const isTimeGuard = (guard: PauseGuard) =>
+				guard === "lifespan-exceeded" || guard === "tool-timeout" || guard === "stall-timeout";
+			const pauseAtGuard = (
+				guard: PauseGuard,
+				details: { limitName: PauseLimitName; limitValue: number; observedValue: number },
+			) => {
 				if (pausing || !pause || settled || wasAborted || killing) return;
 				pausing = true;
 				const pausedAt = Date.now();
@@ -1554,27 +1622,65 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 						pausedStopped = true;
 					} catch { /* already gone */ }
 				}
+				const { partialOutput, lastTool } = buildPausePartialOutput(currentResult.messages, currentTool);
 				const reason: PauseReason = {
 					guard,
 					turns: currentResult.usage.turns,
 					elapsedMs: pausedAt - startedAt,
+					limitName: details.limitName,
+					limitValue: details.limitValue,
+					observedValue: details.observedValue,
+					usage: { ...currentResult.usage },
+					...(partialOutput ? { partialOutput } : {}),
+					...(lastTool ? { lastTool } : {}),
+					limits: {
+						maxTurns: effectiveMaxTurns,
+						maxDurationMs: effectiveMaxDurationMs,
+						toolTimeoutMs: effectiveToolTimeoutMs,
+						stallTimeoutMs: effectiveStallTimeoutMs,
+					},
 				};
 				void (async () => {
 					let outcome: PauseOutcome = { expired: true };
 					try {
 						outcome = await pause(reason);
 						if (settled || wasAborted || killing || outcome.expired) return;
-						if (typeof outcome.extraTurns === "number" && outcome.extraTurns > 0) {
-							effectiveMaxTurns += Math.floor(outcome.extraTurns);
-						}
-						if (typeof outcome.extraMs === "number" && outcome.extraMs > 0) {
-							effectiveMaxDurationMs += outcome.extraMs;
+						const requestedTurns = typeof outcome.extraTurns === "number" && outcome.extraTurns > 0
+							? Math.floor(outcome.extraTurns) : 0;
+						const requestedMs = typeof outcome.extraMs === "number" && outcome.extraMs > 0
+							? outcome.extraMs : 0;
+						// A resume must extend the dimension the fired guard needs so it
+						// cannot immediately re-trip on the same limit.
+						const extraTurns = requestedTurns > 0
+							? requestedTurns
+							: guard === "turn-budget-exhausted" ? extensionExtraTurns : 0;
+						const extraMs = requestedMs > 0
+							? requestedMs
+							: isTimeGuard(guard) ? extensionExtraMs : 0;
+						if (extraTurns > 0) effectiveMaxTurns += extraTurns;
+						const pausedDuration = Date.now() - pausedAt;
+						if (guard === "lifespan-exceeded") {
+							const observed = details.observedValue;
+							const next = effectiveMaxDurationMs + extraMs;
+							effectiveMaxDurationMs = next > observed + pausedDuration ? next : observed + pausedDuration + extraMs;
+						} else if (guard === "tool-timeout") {
+							const observed = details.observedValue;
+							const next = effectiveToolTimeoutMs + extraMs;
+							effectiveToolTimeoutMs = next > observed ? next : observed + extraMs;
+						} else if (guard === "stall-timeout") {
+							const observed = details.observedValue;
+							const next = effectiveStallTimeoutMs + extraMs;
+							effectiveStallTimeoutMs = next > observed ? next : observed + extraMs;
+						} else if (extraMs > 0) {
+							const observed = pausedAt - startedAt;
+							const next = effectiveMaxDurationMs + extraMs;
+							effectiveMaxDurationMs = next > observed + pausedDuration ? next : observed + pausedDuration + extraMs;
 						}
 						// Turns that arrived while paused are not charged against the
 						// resumed budget, and paused wall-clock is not charged against
 						// the lifespan deadline.
 						turnBaseline += Math.max(0, currentResult.usage.turns - pausedTurns);
-						startedAt += Date.now() - pausedAt;
+						startedAt += pausedDuration;
 						lastEventAt = Date.now();
 						if (guard === "repetition-loop") repeatWarned = false;
 						else budgetWarnedAt = -1;
@@ -1613,7 +1719,13 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				if (repeatCount >= REPEAT_KILL_COUNT) {
 					if (shouldPause("repetition-loop")) {
 						// Only progress past the last pause may fire the guard again.
-						if (effectiveTurns() > lastPauseTurns) pauseAtGuard("repetition-loop");
+						if (effectiveTurns() > lastPauseTurns) {
+							pauseAtGuard("repetition-loop", {
+								limitName: "repeatCount",
+								limitValue: REPEAT_KILL_COUNT,
+								observedValue: repeatCount,
+							});
+						}
 						return;
 					}
 					killRepetition(repeatCount, turns);
@@ -1625,6 +1737,14 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 				if (!watchdogActive || settled || wasAborted || pausing) return;
 				const now = Date.now();
 				if (now - startedAt > effectiveMaxDurationMs) {
+					if (shouldPause("lifespan-exceeded")) {
+						pauseAtGuard("lifespan-exceeded", {
+							limitName: "maxDurationMs",
+							limitValue: effectiveMaxDurationMs,
+							observedValue: now - startedAt,
+						});
+						return;
+					}
 					stopStallWatchdog();
 					let message = `Lifespan exceeded: hard-killed after ${Math.round((now - startedAt) / 1000)}s`;
 					if (currentTool) {
@@ -1639,8 +1759,17 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					return;
 				}
 				if (currentTool && now - Math.max(currentToolStartedAt, lastEventAt) > effectiveToolTimeoutMs) {
+					const toolElapsed = now - Math.max(currentToolStartedAt, lastEventAt);
+					if (shouldPause("tool-timeout")) {
+						pauseAtGuard("tool-timeout", {
+							limitName: "toolTimeoutMs",
+							limitValue: effectiveToolTimeoutMs,
+							observedValue: toolElapsed,
+						});
+						return;
+					}
 					stopStallWatchdog();
-					const silentFor = Math.round((now - Math.max(currentToolStartedAt, lastEventAt)) / 1000);
+					const silentFor = Math.round(toolElapsed / 1000);
 					currentResult.stopReason = "tool-timeout";
 					currentResult.errorMessage =
 						`Tool timeout: tool ${currentTool} produced no output for ${silentFor}s ` +
@@ -1650,11 +1779,20 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					killChild();
 					return;
 				}
-				if (!currentTool && now - lastEventAt > stallTimeoutMs) {
+				if (!currentTool && now - lastEventAt > effectiveStallTimeoutMs) {
+					const stallElapsed = now - lastEventAt;
+					if (shouldPause("stall-timeout")) {
+						pauseAtGuard("stall-timeout", {
+							limitName: "stallTimeoutMs",
+							limitValue: effectiveStallTimeoutMs,
+							observedValue: stallElapsed,
+						});
+						return;
+					}
 					stopStallWatchdog();
 					currentResult.stopReason = "stall-timeout";
 					currentResult.errorMessage =
-						`Stall timeout: no progress for ${Math.round(stallTimeoutMs / 1000)}s ` +
+						`Stall timeout: no progress for ${Math.round(effectiveStallTimeoutMs / 1000)}s ` +
 						`(killed after ${currentResult.usage.turns} turns). Captured output up to this point is preserved.`;
 					currentResult.completedNormally = false;
 					appendDiagnosticTail();
@@ -1671,7 +1809,7 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 			// path (settle, budget kill, stall kill, abort, close/error).
 			stallTimer = setInterval(
 				checkWatchdog,
-				Math.max(1, Math.min(stallTimeoutMs, effectiveToolTimeoutMs, effectiveMaxDurationMs, STALL_CHECK_INTERVAL_MS)),
+				Math.max(1, Math.min(effectiveStallTimeoutMs, effectiveToolTimeoutMs, effectiveMaxDurationMs, STALL_CHECK_INTERVAL_MS)),
 			);
 			stallTimer.unref?.();
 
@@ -1804,7 +1942,11 @@ export async function runSingleAgent(opts: RunSingleAgentOptions): Promise<Singl
 					}
 					if (!pausing && effectiveTurns() >= effectiveMaxTurns + TURN_BUDGET_GRACE && effectiveTurns() > lastPauseTurns) {
 						if (shouldPause("turn-budget-exhausted")) {
-							pauseAtGuard("turn-budget-exhausted");
+							pauseAtGuard("turn-budget-exhausted", {
+								limitName: "maxTurns",
+								limitValue: effectiveMaxTurns,
+								observedValue: effectiveTurns(),
+							});
 						} else {
 							stopStallWatchdog();
 							// First killer wins: buffered turn_end lines after a
@@ -2186,17 +2328,29 @@ function formatElapsed(ms: number): string {
 	return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
 
-/** Parent-facing pause notice: names the guard and the decision the parent owes. */
+/** Parent-facing pause notice: names the guard, the limit that fired, the
+ *  partial output and the extension budget so the parent can decide. */
 function pausedNoticeText(info: PauseInfo): string {
 	const childState = `The child is frozen (SIGSTOP) and its concurrency slot is released. Decide:`;
-	return (
-		`⏸ Run ${info.runId} — paused at the ${info.guard} guard after ${info.turns} turns (${formatElapsed(info.elapsedMs)}).\n\n` +
-		`${childState}\n` +
-		`- resume it with more budget: {action: "resume", runId: ${info.runId}, extraTurns: <n>, extraMs: <n>},\n` +
-		`- steer it with a correction, then resume: {action: "steer", runId: ${info.runId}, message: "..."},\n` +
-		`- or stop it: {action: "cancel", runId: ${info.runId}}.\n` +
-		`If left paused, it expires and is killed (stopReason paused-expired).`
+	const usageStr = formatUsageStats(info.usage) || "n/a";
+	const lines = [
+		`⏸ Run ${info.runId} (${info.agent}) — paused at the ${info.guard} guard after ${info.turns} turns (${formatElapsed(info.elapsedMs)}).`,
+		`Limit fired: ${info.limitName}=${info.limitValue}, observed ${info.observedValue}.`,
+		`Effective budgets: maxTurns=${info.limits.maxTurns}, maxDurationMs=${info.limits.maxDurationMs}, toolTimeoutMs=${info.limits.toolTimeoutMs}, stallTimeoutMs=${info.limits.stallTimeoutMs}.`,
+		`Usage: ${usageStr}.`,
+		`Extensions used: ${info.extensionsUsed}/${info.maxExtensions} (${info.extensionsRemaining} remaining). Suggested extension: extraTurns=${info.suggested.extraTurns}, extraMs=${info.suggested.extraMs}.`,
+	];
+	if (info.partialOutput) lines.push(`Partial output:\n${info.partialOutput}`);
+	else if (info.lastTool) lines.push(`Last tool: ${info.lastTool}`);
+	lines.push(
+		"",
+		childState,
+		`- resume it with more budget: {action: "resume", runId: ${info.runId}, extraTurns: <n>, extraMs: <n>} (suggested: extraTurns ${info.suggested.extraTurns}, extraMs ${info.suggested.extraMs}),`,
+		`- steer it with a correction, then resume: {action: "steer", runId: ${info.runId}, message: "..."},`,
+		`- or stop it: {action: "cancel", runId: ${info.runId}}.`,
+		`If left paused, it expires and is killed (stopReason paused-expired).`,
 	);
+	return lines.join("\n");
 }
 
 /** Status line for one delivered run (async result push, ADR-0014). */
@@ -2213,7 +2367,7 @@ function deliveryText(delivery: RunDelivery): string {
 		? `Cancelled by orchestrator.\n\n${getResultOutput(r)}`
 		: failed
 			? `Agent ${r.stopReason || "failed"}: ${getResultOutput(r)}`
-			: getFinalOutput(r.messages) || "(no output)";
+			: getFinalOutput(r.messages, r.partialOutput ?? "") || "(no output)";
 	return `${header}\n\n${withTouchedFiles(withSessionNote(r, body), r.messages)}`;
 }
 
@@ -2255,6 +2409,12 @@ export interface DelegateDeps {
 	/** How long a paused child is held before the expiry kill fires (ms), from
 	 *  orchestrator.json `pauseExpiryMs`. Falls back to 15 minutes. */
 	getPauseExpiryMs?: () => number;
+	/** Extension budget for paused runs (orchestrator.json maxExtensions). */
+	getMaxExtensions?: () => number;
+	/** Suggested/default extra turns reported in a pause notice. */
+	getExtensionExtraTurns?: () => number;
+	/** Suggested/default extra ms reported in a pause notice. */
+	getExtensionExtraMs?: () => number;
 	/** Shared parent-session admission limits, read on dispatch/slot release. */
 	getMaxConcurrency?: () => number;
 	getMaxQueuedRuns?: () => number;
@@ -2436,6 +2596,11 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 		now: () => Date.now(),
 		limits: () => ({ maxConcurrency: deps.getMaxConcurrency?.() ?? 4, maxQueuedRuns: deps.getMaxQueuedRuns?.() ?? 32 }),
 		pauseExpiryMs: () => deps.getPauseExpiryMs?.() ?? 900_000,
+		extensionBudget: () => ({
+			maxExtensions: deps.getMaxExtensions?.() ?? DEFAULT_CONFIG.maxExtensions,
+			extraTurns: deps.getExtensionExtraTurns?.() ?? DEFAULT_CONFIG.extensionExtraTurns,
+			extraMs: deps.getExtensionExtraMs?.() ?? DEFAULT_CONFIG.extensionExtraMs,
+		}),
 	});
 	activeWatcher = watcher;
 
@@ -2820,7 +2985,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				try {
 					const resumed = watcher.resume(params.runId, { extraTurns: params.extraTurns, extraMs: params.extraMs });
 					return {
-						content: [{ type: "text", text: `Resumed run ${resumed.runId} (${resumed.agent}) with +${resumed.extraTurns} turns and +${resumed.extraMs}ms; state is ${resumed.state}. Its final result arrives normally.` }],
+						content: [{ type: "text", text: `Resumed run ${resumed.runId} (${resumed.agent}) with +${resumed.extraTurns} turns and +${resumed.extraMs}ms; state is ${resumed.state}. Extensions used: ${resumed.extensionsUsed}/${resumed.maxExtensions}. Its final result arrives normally.` }],
 						details: details("single"),
 					};
 				} catch (failure) {
@@ -2906,7 +3071,10 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 							blockedTools: [...new Set([...(deps.getChildBlockedTools?.() ?? []), ...(agent.blockTools ?? [])])],
 							extensions, parentPrompt, getAllTools: () => pi.getAllTools(),
 							cwd: task.cwd, step: hasChain ? index + 1 : undefined,
-							signal: ownedSignal, registerKill, registerSteer, pause, pauseOnGuards: deps.getPauseOnGuards?.() ?? [...DEFAULT_PAUSE_ON_GUARDS], onProgress, onUpdate: partial,
+							signal: ownedSignal, registerKill, registerSteer, pause, pauseOnGuards: deps.getPauseOnGuards?.() ?? [...DEFAULT_PAUSE_ON_GUARDS],
+							extensionExtraTurns: deps.getExtensionExtraTurns?.() ?? DEFAULT_CONFIG.extensionExtraTurns,
+							extensionExtraMs: deps.getExtensionExtraMs?.() ?? DEFAULT_CONFIG.extensionExtraMs,
+							onProgress, onUpdate: partial,
 							makeDetails: (results) => details(mode, results),
 							sessionOpts: { persist: deps.getChildSessions?.() ?? true, parentSessionFile: deps.getParentSessionFile?.(ctx) },
 							resumeSession: resume,
@@ -2957,10 +3125,10 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 							return pausedDispatch(result.paused, results, `Chain paused at step ${i + 1} (${task.agent}).`);
 						}
 						if (isFailedResult(result)) return error(`Chain stopped at step ${i + 1} (${task.agent}): ${getResultOutput(result)}`, "chain", results);
-						previous = getFinalOutput(result.messages);
+						previous = getFinalOutput(result.messages, result.partialOutput ?? "");
 					}
 					const last = results[results.length - 1];
-					return { content: [{ type: "text", text: withTouchedFiles(withSessionNote(last, getFinalOutput(last.messages) || "(no output)"), last.messages) }], details: details("chain", results) };
+					return { content: [{ type: "text", text: withTouchedFiles(withSessionNote(last, getFinalOutput(last.messages, last.partialOutput ?? "") || "(no output)"), last.messages) }], details: details("chain", results) };
 				}
 				if (hasTasks) {
 					const allResults: SingleResult[] = tasks.map((t) => ({ agent: t.agent, task: t.task, agentSource: "unknown", exitCode: -1, completedNormally: false, messages: [], stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0, toolTurns: 0 } }));
@@ -2995,7 +3163,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 					return pausedDispatch(result.paused, [result]);
 				}
 				if (isFailedResult(result)) return error(withTouchedFiles(`Agent ${result.stopReason || "failed"}: ${getResultOutput(result)}`, result.messages), "single", [result]);
-				return { content: [{ type: "text", text: withTouchedFiles(withSessionNote(result, getFinalOutput(result.messages) || "(no output)"), result.messages) }], details: details("single", [result]) };
+				return { content: [{ type: "text", text: withTouchedFiles(withSessionNote(result, getFinalOutput(result.messages, result.partialOutput ?? "") || "(no output)"), result.messages) }], details: details("single", [result]) };
 			} catch (failure) {
 				return error(failure instanceof Error ? failure.message : String(failure), mode, chainResults);
 			} finally {
@@ -3084,7 +3252,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				const isError = status === "failed";
 				const icon = statusIcon(theme, status);
 				const displayItems = getDisplayItems(r.messages);
-				const finalOutput = getFinalOutput(r.messages);
+				const finalOutput = getFinalOutput(r.messages, r.partialOutput ?? "");
 
 				if (expanded) {
 					const container = new Container();
@@ -3153,7 +3321,7 @@ export function registerDelegateTool(pi: any, deps: DelegateDeps): void {
 				for (const r of details.results) {
 					const rIcon = statusIcon(theme, taskStatus(r, callIsPartial));
 					const displayItems = getDisplayItems(r.messages);
-					const finalOutput = getFinalOutput(r.messages);
+					const finalOutput = getFinalOutput(r.messages, r.partialOutput ?? "");
 
 					container.addChild(new Spacer(1));
 					container.addChild(

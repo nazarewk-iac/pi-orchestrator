@@ -150,6 +150,30 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 			}, 10);
 			return;
 		}
+		if (scenario === "lifespan-pause" || scenario === "stall-pause") {
+			writeProgress({ turns: 1, lastEventAt: Date.now() });
+			const releaseFile = path.join(directory, "release");
+			const timer = setInterval(() => {
+				if (!fs.existsSync(releaseFile)) return;
+				clearInterval(timer);
+				writeProgress({ turns: 2, repeatCount: 0, lastEventAt: Date.now() });
+				emit({ type: "agent_settled" });
+			}, 10);
+			return;
+		}
+		if (scenario === "tool-timeout-pause") {
+			writeProgress({ turns: 1, currentTool: "bash", currentToolStartedAt: Date.now(), lastEventAt: Date.now() });
+			emit({ type: "tool_execution_start", toolCallId: "t-pause", toolName: "bash" });
+			const releaseFile = path.join(directory, "release");
+			const timer = setInterval(() => {
+				if (!fs.existsSync(releaseFile)) return;
+				clearInterval(timer);
+				emit({ type: "tool_execution_end", toolCallId: "t-pause", toolName: "bash" });
+				writeProgress({ turns: 2, currentTool: null, currentToolStartedAt: null, repeatCount: 0, lastEventAt: Date.now() });
+				emit({ type: "agent_settled" });
+			}, 10);
+			return;
+		}
 		if (scenario === "repeat-pause" || scenario === "budget-pause") {
 			const releaseFile = path.join(directory, "release");
 			const settleOnRelease = () => {

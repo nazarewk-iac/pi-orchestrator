@@ -17,7 +17,7 @@ import { fleetTasksSnapshot, idleFleetWidgetLines, renderFleetLines, runSingleAg
 import { createFleetPanel, renderFleetPanel } from "../src/fleet-panel.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import { collectTouchedFiles, fleetKey, formatTouchedFiles, isToolTurn, nextFleetRunId, parallelProgress, runStatus, taskStatus, type SingleResult } from "../src/delegate.ts";
-import { buildChildSpawnArgs, expandBlockedToolsToNames, passThroughMatchers, resolveChildExcludeTools, resolveThinkingLevel, stableSessionId } from "../src/delegate.ts";
+import { buildChildSpawnArgs, buildPausePartialOutput, expandBlockedToolsToNames, passThroughMatchers, resolveChildExcludeTools, resolveThinkingLevel, stableSessionId } from "../src/delegate.ts";
 import { agentOverridesFromTask, applyAgentOverrides, validateAgentOverrides } from "../src/delegate.ts";
 
 // Provider-neutral model placeholders and OS-native synthetic paths — the
@@ -1578,7 +1578,17 @@ test("async pause: pause notice is delivered with details.paused and the resume 
 	const runId = accepted.details.accepted[0].runId;
 	assert.equal(h.sendCalls.length, 1, "pause notice is delivered while the run is paused");
 	const notice = h.sendCalls[0].msg;
-	assert.deepEqual(notice.details.paused, { guard: "repetition-loop", turns: 6, elapsedMs: 1500, runId });
+	const pausedInfo = notice.details.paused;
+	assert.equal(pausedInfo.guard, "repetition-loop");
+	assert.equal(pausedInfo.turns, 6);
+	assert.equal(pausedInfo.elapsedMs, 1500);
+	assert.equal(pausedInfo.runId, runId);
+	assert.equal(pausedInfo.agent, "scout");
+	assert.equal(pausedInfo.limitName, "repeatCount");
+	assert.equal(pausedInfo.maxExtensions, 3);
+	assert.equal(pausedInfo.extensionsUsed, 0);
+	assert.equal(pausedInfo.extensionsRemaining, 3);
+	assert.deepEqual(pausedInfo.suggested, { extraTurns: 25, extraMs: 900000 });
 	assert.match(notice.content[0].text, /paused/i);
 	assert.match(notice.content[0].text, /resume/i);
 	assert.match(notice.content[0].text, /cancel/i);
@@ -2422,4 +2432,251 @@ test("RPC hard-kills a guard that is not in pauseOnGuards", { timeout: 5000 }, a
 	assert.equal(result.completedNormally, false);
 	assert.equal(result.stopReason, "repetition-loop");
 	assert.equal(pauseCalls.length, 0, "pause hook is not called for a guard outside pauseOnGuards");
+});
+
+
+// ── Every guard pauses with enriched notice fields and resumes without re-trip ──
+
+test("buildPausePartialOutput truncates long text and includes the last tool command", () => {
+	const longText = "x".repeat(5000);
+	const messages = [{
+		role: "assistant",
+		content: [
+			{ type: "text", text: longText },
+			{ type: "toolCall", name: "bash", id: "t1", arguments: { command: "ls -la /tmp" } },
+		],
+	}] as any;
+	const out = buildPausePartialOutput(messages, null);
+	assert.ok(out.partialOutput, "partial output is present");
+	assert.ok(out.partialOutput!.length < 2600, "text is truncated near 2000 chars");
+	assert.match(out.partialOutput!, /Last tool: bash: ls -la \/tmp/);
+	assert.equal(out.lastTool, "bash: ls -la /tmp");
+});
+
+test("RPC pauses at lifespan-exceeded with notice fields and resumes without re-tripping", { timeout: 6000 }, async (t) => {
+	let pauseReason: any;
+	let resumePause!: (outcome: any) => void;
+	let pauseCount = 0;
+	const h = rpcProgressHarness(t, "lifespan-pause", {
+		maxDurationMs: 100, stallTimeoutMs: 5000, toolTimeoutMs: 5000,
+		pauseOnGuards: ["lifespan-exceeded"],
+		pause: (reason: any) => {
+			pauseCount++;
+			pauseReason = reason;
+			return new Promise((resolve) => { resumePause = resolve; });
+		},
+	});
+	const run = runSingleAgent(h.options as any);
+	const reason = await waitForCondition(() => pauseReason);
+	assert.equal(reason.guard, "lifespan-exceeded");
+	assert.equal(reason.limitName, "maxDurationMs");
+	assert.equal(reason.limitValue, 100);
+	assert.ok(reason.observedValue >= 100);
+	assert.ok(reason.elapsedMs >= 100);
+	assert.equal(reason.limits.maxDurationMs, 100);
+	assert.equal(reason.limits.maxTurns, 20);
+	assert.equal(reason.limits.toolTimeoutMs, 5000);
+	assert.equal(reason.limits.stallTimeoutMs, 5000);
+	assert.equal(typeof reason.usage.input, "number");
+	assert.match(reason.partialOutput, /partial output/);
+	resumePause({ extraMs: 5000 });
+	await new Promise((resolve) => setTimeout(resolve, 250));
+	assert.equal(pauseCount, 1, "resumed lifespan limit does not re-trip before release");
+	fs.writeFileSync(path.join(h.directory, "release"), "1");
+	const result = await run;
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	assert.equal(pauseCount, 1);
+});
+
+test("RPC pauses at tool-timeout with notice fields and resumes without re-tripping", { timeout: 6000 }, async (t) => {
+	let pauseReason: any;
+	let resumePause!: (outcome: any) => void;
+	let pauseCount = 0;
+	const h = rpcProgressHarness(t, "tool-timeout-pause", {
+		maxDurationMs: 5000, stallTimeoutMs: 5000, toolTimeoutMs: 100,
+		pauseOnGuards: ["tool-timeout"],
+		pause: (reason: any) => {
+			pauseCount++;
+			pauseReason = reason;
+			return new Promise((resolve) => { resumePause = resolve; });
+		},
+	});
+	const run = runSingleAgent(h.options as any);
+	const reason = await waitForCondition(() => pauseReason);
+	assert.equal(reason.guard, "tool-timeout");
+	assert.equal(reason.limitName, "toolTimeoutMs");
+	assert.equal(reason.limitValue, 100);
+	assert.ok(reason.observedValue >= 100);
+	assert.equal(reason.limits.toolTimeoutMs, 100);
+	assert.match(reason.partialOutput, /partial output/);
+	assert.match(reason.partialOutput, /Last tool: bash/);
+	assert.equal(reason.lastTool, "bash");
+	resumePause({ extraMs: 5000 });
+	await new Promise((resolve) => setTimeout(resolve, 250));
+	assert.equal(pauseCount, 1, "resumed tool limit does not re-trip before release");
+	fs.writeFileSync(path.join(h.directory, "release"), "1");
+	const result = await run;
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	assert.equal(pauseCount, 1);
+});
+
+test("RPC pauses at stall-timeout with notice fields and resumes without re-tripping", { timeout: 6000 }, async (t) => {
+	let pauseReason: any;
+	let resumePause!: (outcome: any) => void;
+	let pauseCount = 0;
+	const h = rpcProgressHarness(t, "stall-pause", {
+		maxDurationMs: 5000, stallTimeoutMs: 80, toolTimeoutMs: 5000,
+		pauseOnGuards: ["stall-timeout"],
+		pause: (reason: any) => {
+			pauseCount++;
+			pauseReason = reason;
+			return new Promise((resolve) => { resumePause = resolve; });
+		},
+	});
+	const run = runSingleAgent(h.options as any);
+	const reason = await waitForCondition(() => pauseReason);
+	assert.equal(reason.guard, "stall-timeout");
+	assert.equal(reason.limitName, "stallTimeoutMs");
+	assert.equal(reason.limitValue, 80);
+	assert.ok(reason.observedValue >= 80);
+	assert.equal(reason.limits.stallTimeoutMs, 80);
+	assert.match(reason.partialOutput, /partial output/);
+	resumePause({ extraMs: 5000 });
+	await new Promise((resolve) => setTimeout(resolve, 250));
+	assert.equal(pauseCount, 1, "resumed stall limit does not re-trip before release");
+	fs.writeFileSync(path.join(h.directory, "release"), "1");
+	const result = await run;
+	assert.equal(result.completedNormally, true, JSON.stringify(result));
+	assert.equal(result.stopReason, "stop");
+	assert.equal(pauseCount, 1);
+});
+
+test("pause notice carries limit, partial output, usage and extension budget", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	const h = dispatchHarness(null, {
+		getPauseOnGuards: () => ["lifespan-exceeded"],
+		getMaxExtensions: () => 2,
+		getExtensionExtraTurns: () => 10,
+		getExtensionExtraMs: () => 5000,
+		runAgent: (call: any) => {
+			call.registerKill?.(() => finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" })));
+			return new Promise<SingleResult>((resolve) => {
+				finishRun = resolve;
+				call.pause({
+					guard: "lifespan-exceeded", turns: 4, elapsedMs: 1200,
+					limitName: "maxDurationMs", limitValue: 1000, observedValue: 1200,
+					usage: { input: 10, output: 20, cacheRead: 0, cacheWrite: 0, cost: 0.5, contextTokens: 100, turns: 4, toolTurns: 2 },
+					partialOutput: "working on it\n\nLast tool: bash: ls",
+					lastTool: "bash: ls",
+					limits: { maxTurns: 50, maxDurationMs: 1000, toolTimeoutMs: 3000, stallTimeoutMs: 4000 },
+				});
+			});
+		},
+	});
+	await h.execute({ agent: "scout", task: "budget notice" });
+	assert.equal(h.sendCalls.length, 1);
+	const notice = h.sendCalls[0].msg;
+	const p = notice.details.paused;
+	assert.equal(p.guard, "lifespan-exceeded");
+	assert.equal(p.limitName, "maxDurationMs");
+	assert.equal(p.limitValue, 1000);
+	assert.equal(p.observedValue, 1200);
+	assert.equal(p.partialOutput, "working on it\n\nLast tool: bash: ls");
+	assert.equal(p.lastTool, "bash: ls");
+	assert.equal(p.usage.input, 10);
+	assert.equal(p.usage.turns, 4);
+	assert.deepEqual(p.limits, { maxTurns: 50, maxDurationMs: 1000, toolTimeoutMs: 3000, stallTimeoutMs: 4000 });
+	assert.equal(p.extensionsUsed, 0);
+	assert.equal(p.extensionsRemaining, 2);
+	assert.equal(p.maxExtensions, 2);
+	assert.deepEqual(p.suggested, { extraTurns: 10, extraMs: 5000 });
+	const text = notice.content[0].text;
+	assert.match(text, /lifespan-exceeded/);
+	assert.match(text, /maxDurationMs=1000/);
+	assert.match(text, /observed 1200/);
+	assert.match(text, /Partial output:/);
+	assert.match(text, /working on it/);
+	assert.match(text, /Extensions used: 0\/2/);
+	assert.match(text, /extraTurns=10/);
+	assert.match(text, /extraMs=5000/);
+	await h.execute({ action: "resume", runId: p.runId, extraMs: 5000 });
+	finishRun(singleResult({ completedNormally: true, exitCode: 0, stopReason: "stop" }));
+	await flushD();
+	await h.emit("session_shutdown");
+});
+
+test("resume rejects past maxExtensions with a clear message to the parent", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	let pauseCount = 0;
+	const h = dispatchHarness(null, {
+		getPauseOnGuards: () => ["repetition-loop"],
+		getMaxExtensions: () => 1,
+		runAgent: (call: any) => {
+			call.registerKill?.(() => finishRun?.(singleResult({ completedNormally: false, exitCode: 1, stopReason: "aborted" })));
+			const pending = new Promise<SingleResult>((resolve) => { finishRun = resolve; });
+			const pause = () => call.pause({ guard: "repetition-loop", turns: 2, elapsedMs: 10 }).then((outcome: any) => {
+				pauseCount++;
+				if (pauseCount === 1) pause();
+				else finishRun(singleResult({ completedNormally: true, exitCode: 0, stopReason: "stop" }));
+				return outcome;
+			});
+			pause();
+			return pending;
+		},
+	});
+	const accepted = await h.execute({ agent: "scout", task: "max extensions" });
+	const runId = accepted.details.accepted[0].runId;
+	assert.equal(h.sendCalls.length, 1);
+	const first = await h.execute({ action: "resume", runId, extraTurns: 2 });
+	assert.match(first.content[0].text, /Resumed run/);
+	await flushD();
+	assert.equal(h.sendCalls.length, 2, "second pause notice arrives");
+	const second = await h.execute({ action: "resume", runId, extraTurns: 2 });
+	assert.equal(second.isError, true);
+	assert.match(second.content[0].text, /maxExtensions/);
+	assert.match(second.content[0].text, /already used all 1 extension/);
+	const cancelled = await h.execute({ action: "cancel", runId });
+	assert.equal(cancelled.isError, undefined);
+	await flushD();
+	await h.emit("session_shutdown");
+});
+
+test("paused-expired delivery keeps partial output and the paused-expired message, not aborted", async () => {
+	let finishRun!: (result: SingleResult) => void;
+	let pausePromise: Promise<any> | undefined;
+	const h = dispatchHarness(null, {
+		getPauseExpiryMs: () => 20,
+		getPauseOnGuards: () => ["lifespan-exceeded"],
+		runAgent: (call: any) => {
+			call.registerKill?.(() => {
+				finishRun?.(singleResult({
+					completedNormally: false, exitCode: 1, stopReason: "aborted",
+					errorMessage: "Subagent was aborted", messages: [],
+				}));
+			});
+			return new Promise<SingleResult>((resolve) => {
+				finishRun = resolve;
+				pausePromise = call.pause({
+					guard: "lifespan-exceeded", turns: 4, elapsedMs: 1200,
+					limitName: "maxDurationMs", limitValue: 1000, observedValue: 1200,
+					partialOutput: "partial work before expiry",
+				});
+			});
+		},
+	});
+	await h.execute({ agent: "scout", task: "expiry keeps output" });
+	const outcome = await pausePromise!;
+	assert.deepEqual(outcome, { expired: true });
+	await flushD();
+	const expired = h.sendCalls.map((call) => call.msg).find((msg) => msg.details.results?.[0]?.stopReason === "paused-expired");
+	assert.ok(expired, "paused-expired outcome delivered");
+	const result = expired.details.results[0];
+	assert.match(result.errorMessage, /expired/i);
+	assert.doesNotMatch(result.errorMessage, /aborted/i);
+	assert.equal(result.partialOutput, "partial work before expiry");
+	assert.match(expired.content[0].text, /partial work before expiry/);
+	assert.match(expired.content[0].text, /expired/i);
+	await h.emit("session_shutdown");
 });

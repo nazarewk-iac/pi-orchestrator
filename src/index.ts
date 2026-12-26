@@ -405,6 +405,9 @@ export function buildDelegateDeps(getConfig: () => OrchestratorConfig, onIdle: (
 		getToolTimeoutMs: () => getConfig().toolTimeoutMs,
 		getPauseOnGuards: () => getConfig().pauseOnGuards ?? [...DEFAULT_PAUSE_ON_GUARDS],
 		getPauseExpiryMs: () => getConfig().pauseExpiryMs,
+		getMaxExtensions: () => getConfig().maxExtensions,
+		getExtensionExtraTurns: () => getConfig().extensionExtraTurns,
+		getExtensionExtraMs: () => getConfig().extensionExtraMs,
 		// Global child-side block list (ADR-0007); unioned with per-agent
 		// blockTools inside delegate.ts resolveBlockedTools.
 		getChildBlockedTools: () => getConfig().childBlockedTools,

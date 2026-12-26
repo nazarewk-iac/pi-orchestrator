@@ -30,6 +30,11 @@ test("published JSON schema describes defaults and validates editable values wit
 	}
 	assert.match(schema.properties.maxQueuedRuns.description, /0 disables/);
 	assert.equal(schema.properties.stallTimeoutMs.default, 600000);
+	assert.deepEqual(schema.properties.pauseOnGuards.default, ["repetition-loop", "turn-budget-exhausted", "lifespan-exceeded", "tool-timeout", "stall-timeout"]);
+	assert.equal(schema.properties.maxExtensions.default, 3);
+	assert.equal(schema.properties.maxExtensions.minimum, 0);
+	assert.equal(schema.properties.extensionExtraTurns.default, 25);
+	assert.equal(schema.properties.extensionExtraMs.default, 900000);
 	assert.equal("delegateBackend" in schema.properties, false, "the removed backend option is gone from the schema");
 	const empty = {};
 	assert.equal(Check(schema, empty), true);
@@ -45,6 +50,8 @@ test("published JSON schema describes defaults and validates editable values wit
 		{ modelOverrides: { "custom-agent": "openrouter/model", "custom\nagent": "provider/model" } },
 		{ builtinFleet: { "custom\nagent": { thinking: "high", hidden: false } } },
 		{ maxTurns: 1, stallTimeoutMs: 0.5, async: false },
+		{ maxExtensions: 0, extensionExtraTurns: 1, extensionExtraMs: 0.5 },
+		{ pauseOnGuards: ["lifespan-exceeded", "tool-timeout", "stall-timeout"] },
 		{ maxConcurrency: 1, maxQueuedRuns: 0 },
 		{ maxConcurrency: 100_000, maxQueuedRuns: 100_000 },
 		{ maxConcurrency: Number.MAX_SAFE_INTEGER, maxQueuedRuns: Number.MAX_SAFE_INTEGER },
@@ -54,6 +61,10 @@ test("published JSON schema describes defaults and validates editable values wit
 		{ showFleetWidget: "false" }, { showFleetWidget: null }, { showFleetWidget: 0 },
 		{ showFleetWidget: [] }, { showFleetWidget: {} },
 		{ maxTurn: 7 }, { maxTurns: 0 }, { maxTurns: 1.5 }, { maxTurns: "7" },
+		{ maxExtensions: -1 }, { maxExtensions: 1.5 }, { maxExtensions: "3" },
+		{ extensionExtraTurns: 0 }, { extensionExtraTurns: "25" },
+		{ extensionExtraMs: 0 }, { extensionExtraMs: -1 }, { extensionExtraMs: "900" },
+		{ pauseOnGuards: ["bogus-guard"] },
 		{ maxConcurrency: 0 }, { maxConcurrency: -1 }, { maxConcurrency: 1.5 }, { maxConcurrency: "4" },
 		{ maxQueuedRuns: -1 }, { maxQueuedRuns: 0.5 }, { maxQueuedRuns: "0" },
 		{ maxConcurrency: null }, { maxQueuedRuns: false },

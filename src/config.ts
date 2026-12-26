@@ -27,9 +27,9 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import * as jsonc from "jsonc-parser";
 
-import { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS, type BuiltinFleetEntry, type OrchestratorConfig } from "./config-schema.ts";
+import { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, PAUSE_GUARDS, THINKING_LEVELS, type BuiltinFleetEntry, type OrchestratorConfig } from "./config-schema.ts";
 
-export { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, THINKING_LEVELS };
+export { DEFAULT_CONFIG, DEFAULT_PAUSE_ON_GUARDS, PAUSE_GUARDS, THINKING_LEVELS };
 export type { BuiltinFleetEntry, OrchestratorConfig };
 
 const CONFIG_FILENAME = "orchestrator.jsonc";
@@ -215,6 +215,9 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			toolTimeoutMs: parseToolTimeoutMs(raw.toolTimeoutMs) ?? DEFAULT_CONFIG.toolTimeoutMs,
 			pauseOnGuards: parsePauseOnGuards(raw.pauseOnGuards) ?? [...DEFAULT_PAUSE_ON_GUARDS],
 			pauseExpiryMs: parsePauseExpiryMs(raw.pauseExpiryMs) ?? DEFAULT_CONFIG.pauseExpiryMs,
+			maxExtensions: parseSafeInteger(raw.maxExtensions, 0) ?? DEFAULT_CONFIG.maxExtensions,
+			extensionExtraTurns: parseSafeInteger(raw.extensionExtraTurns, 1) ?? DEFAULT_CONFIG.extensionExtraTurns,
+			extensionExtraMs: parseMaxDurationMs(raw.extensionExtraMs) ?? DEFAULT_CONFIG.extensionExtraMs,
 		};
 	} catch {
 		return {
@@ -232,6 +235,9 @@ export function readConfig(cwd: string): OrchestratorConfig {
 			toolTimeoutMs: DEFAULT_CONFIG.toolTimeoutMs,
 			pauseOnGuards: [...DEFAULT_PAUSE_ON_GUARDS],
 			pauseExpiryMs: DEFAULT_CONFIG.pauseExpiryMs,
+			maxExtensions: DEFAULT_CONFIG.maxExtensions,
+			extensionExtraTurns: DEFAULT_CONFIG.extensionExtraTurns,
+			extensionExtraMs: DEFAULT_CONFIG.extensionExtraMs,
 		};
 	}
 }
@@ -288,15 +294,16 @@ function parsePauseExpiryMs(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
-/** Pause guard list or undefined. Every entry must be one of the two known
- *  guard literals; duplicates are removed. Any unknown entry makes the whole
- *  value invalid so the caller falls back to the default. */
+/** Pause guard list or undefined. Every entry must be one of the known guard
+ *  literals; duplicates are removed. Any unknown entry makes the whole value
+ *  invalid so the caller falls back to the default. */
 function parsePauseOnGuards(value: unknown): OrchestratorConfig["pauseOnGuards"] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const out: OrchestratorConfig["pauseOnGuards"] = [];
 	for (const entry of value) {
-		if (entry !== "repetition-loop" && entry !== "turn-budget-exhausted") return undefined;
-		if (!out.includes(entry)) out.push(entry);
+		if (typeof entry !== "string" || !(PAUSE_GUARDS as readonly string[]).includes(entry)) return undefined;
+		const guard = entry as OrchestratorConfig["pauseOnGuards"][number];
+		if (!out.includes(guard)) out.push(guard);
 	}
 	return out;
 }
